@@ -41,7 +41,8 @@ Flags still work through the launchers: `./run.sh --domain acme.com --org Acme`.
 | TLS endpoints | Real handshakes with the `openssl` binary: TLS versions, PQC and classical key exchange groups, cipher suites, full certificate chain | 2, 3, 4 |
 | SSH endpoints | Reads the server's offered algorithms (no login): PQC key exchange, host keys, ciphers | 4, 5 |
 | Certificate files | Finds .pem/.crt/.cer/.der files, rates key, signature, expiry; flags unencrypted private keys (content is not read) | 3, 4 |
-| Source code and configs | Pattern match for RSA, P-256, SHA-1, 3DES, old TLS, ML-KEM, ML-DSA, and more | 2, 5 |
+| Source code and configs | Pattern match for RSA, P-256, SHA-1, SHA-256/384/512, AES-128/256, 3DES, old TLS (Python, Go, Java, .NET, Node, nginx, Apache, OpenSSL), SSH algorithms, ML-KEM, ML-DSA. Reads extensionless files such as `sshd_config`, `Dockerfile` and shell scripts | 2, 5 |
+| Binaries, packages, firmware | `--bin-dir`: ELF, PE, Mach-O, firmware images, JAR/APK/WAR contents. Finds crypto library versions (OpenSSL, mbed TLS, wolfSSL, BoringSSL, liboqs), algorithm names in strings, and embedded certificates | 4, 5 |
 | AWS (optional) | Read-only: ACM certs, Private CA, load balancer TLS policies, API Gateway, CloudFront | 2, 3, 4 |
 
 ## How it finds endpoints
@@ -135,7 +136,9 @@ The readiness score (0 to 100) is the average of all asset ratings. Use it to tr
 
 ## Limits
 
-* Firmware, HSMs, VPN appliances, Wi-Fi, smart cards, and IPsec/IKE are not scanned. Ask vendors for written PQC statements.
+* **A clean result is not proof.** What it finds is real enough to act on, but files it did not read (see the Coverage table in the report) or patterns no rule matches can still hold weak crypto.
+* Binary and firmware results come from strings and embedded certificates only. Compressed or encrypted firmware and crypto with no readable names are missed.
+* HSMs, VPN appliances, Wi-Fi, smart cards, and IPsec/IKE are not scanned. Ask vendors for written PQC statements.
 * Code results come from pattern matching and include false positives. For deep analysis, use CBOMkit or sonar-cryptography.
 * AWS load balancer ratings use policy names. The live TLS scan of the same endpoint is the ground truth.
 * Removing X25519 and P-256 from public websites can break old clients. Check your client mix first.

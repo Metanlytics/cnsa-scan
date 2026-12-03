@@ -55,6 +55,44 @@ def test_targets():
     t = P.parse_target("10.0.0.5:22", "t"); assert t.proto == "ssh"
     assert P.parse_target("# comment", "t") is None
 
+
+
+def _rule_hits(line):
+    return {n for n, rx, st, prim, step in P.CODE_RE if rx.search(line)}
+
+def test_discovery_patterns():
+    assert "Old TLS / SSL" in _rule_hits("cfg := &tls.Config{MinVersion: tls.VersionTLS10}")
+    assert "Old TLS / SSL" in _rule_hits("p = SslProtocols.Tls11 | SslProtocols.Tls12;")
+    assert "Old TLS / SSL" not in _rule_hits("p = SslProtocols.Tls12 | SslProtocols.Tls13;")
+    assert "Old TLS / SSL" in _rule_hits('SSLContext.getInstance("TLSv1");')
+    assert "Old TLS / SSL" in _rule_hits("ssl_protocols TLSv1 TLSv1.2;")
+    assert "Old TLS / SSL" not in _rule_hits("ssl_protocols TLSv1.2 TLSv1.3;")
+    assert "Old TLS / SSL" not in _rule_hits("MinProtocol = TLSv1.2")
+    assert "SSH legacy algorithms" in _rule_hits("KexAlgorithms diffie-hellman-group14-sha1")
+    assert "AES-256" in _rule_hits("Ciphers aes256-gcm@openssh.com")
+    assert "SHA-384 / SHA-512" in _rule_hits("h := sha512.Sum384(data)")
+    assert "PQC (ML-KEM, ML-DSA, SLH-DSA, LMS, XMSS)" in _rule_hits("KexAlgorithms mlkem768x25519-sha256")
+    assert "Ed25519 / X25519" not in _rule_hits("ssl_ecdh_curve X25519MLKEM768;")
+
+def test_extensionless_files(tmp=None):
+    import tempfile, os
+    d = tempfile.mkdtemp()
+    for name, body in (("sshd_config", b"Ciphers aes128-cbc\n"), ("deploy", b"#!/bin/sh\necho hi\n"), ("blob", b"\x00\x01\x02")):
+        open(os.path.join(d, name), "wb").write(body)
+    assert P.code_candidate(os.path.join(d, "sshd_config"))
+    assert P.code_candidate(os.path.join(d, "deploy"))
+    assert not P.code_candidate(os.path.join(d, "blob"))
+
+def test_csv_injection():
+    assert P._cell('=HYPERLINK("http://x")') == "'=HYPERLINK(\"http://x\")"
+    assert P._cell("@SUM(A1)").startswith("'")
+    assert P._cell("CN=example.com") == "CN=example.com"
+
+def test_ssh_cnsa2_names():
+    assert P._ssh_rate("mlkem1024-sha384", P.SSH_KEX) == "pass"
+    assert P._ssh_rate("ssh-mldsa87", P.SSH_HOSTKEY) == "pass"
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)

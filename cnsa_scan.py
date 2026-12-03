@@ -105,6 +105,7 @@ class Results:
         self.assets: list[Asset] = []
         self.algorithms: dict[str, dict] = {}   # for the CBOM
         self.notes: list[str] = []
+        self.coverage: list[tuple[str, str, dict]] = []
 
     def add_finding(self, **kw) -> None:
         self.findings.append(Finding(**kw))
@@ -763,7 +764,8 @@ def scan_tls(res: Results, ossl: OpenSSL, t: Target, quick: bool) -> None:
 # SSH scanner (reads the server KEXINIT, no login)
 # --------------------------------------------------------------------------
 SSH_KEX = {
-    "mlkem1024nistp384-sha384": "pass",
+    "mlkem1024-sha384": "pass",
+    "mlkem1024nistp384-sha384": "pq",
     "mlkem768x25519-sha256": "pq", "mlkem768nistp256-sha256": "pq",
     "sntrup761x25519-sha512": "pq", "sntrup761x25519-sha512@openssh.com": "pq",
     "ecdh-sha2-nistp384": "interim", "ecdh-sha2-nistp521": "interim",
@@ -775,6 +777,7 @@ SSH_KEX = {
     "diffie-hellman-group-exchange-sha1": "broken",
 }
 SSH_HOSTKEY = {
+    "ssh-mldsa87": "pass", "ssh-mldsa65": "pq", "ssh-mldsa44": "pq",
     "ecdsa-sha2-nistp384": "interim", "ecdsa-sha2-nistp521": "interim", "rsa-sha2-512": "interim",
     "rsa-sha2-256": "weak", "ecdsa-sha2-nistp256": "weak", "ssh-ed25519": "weak",
     "ssh-rsa": "broken", "ssh-dss": "broken",
@@ -860,7 +863,7 @@ def scan_ssh(res: Results, t: Target, timeout: int) -> None:
         res.add_finding(severity="critical", nsa_step=5, category="SSH", asset=loc, source=t.source,
                         title="SSH offers broken algorithms", detail=", ".join(bad),
                         fix="Remove SHA-1, CBC, 3DES, ssh-rsa and ssh-dss from sshd_config.")
-    hk_ok = [x for x, st in rh.items() if st == "interim"]
+    hk_ok = [x for x, st in rh.items() if st in ("interim", "pq", "pass")]
     if not hk_ok:
         statuses.append("weak")
         res.add_finding(severity="medium", nsa_step=4, category="SSH", asset=loc, source=t.source,
@@ -918,50 +921,111 @@ def scan_cert_dir(res: Results, root: str) -> None:
 
 
 # --------------------------------------------------------------------------
-# Source code (regex heuristics)
+# Source code and config files (regex heuristics)
 # --------------------------------------------------------------------------
-CODE_EXT = {".py", ".java", ".kt", ".go", ".js", ".ts", ".jsx", ".tsx", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs",
-            ".rb", ".php", ".rs", ".swift", ".m", ".scala", ".yaml", ".yml", ".json", ".conf", ".cfg", ".ini",
-            ".toml", ".xml", ".properties", ".tf", ".sh", ".gradle"}
+CODE_EXT = {".py", ".java", ".kt", ".kts", ".go", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".c", ".cc", ".cpp",
+            ".cxx", ".h", ".hpp", ".cs", ".vb", ".fs", ".rb", ".php", ".rs", ".swift", ".m", ".mm", ".scala",
+            ".groovy", ".gradle", ".dart", ".lua", ".pl", ".pm", ".r", ".ex", ".exs", ".erl", ".clj", ".sql",
+            ".yaml", ".yml", ".json", ".conf", ".cnf", ".cfg", ".config", ".ini", ".toml", ".xml", ".properties",
+            ".tf", ".tfvars", ".hcl", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".service",
+            ".j2", ".tpl", ".tmpl", ".env.example", ".policy", ".vcl", ".nginx", ".htaccess", ".pem.example"}
+# Well-known files that usually have no extension (or an unusual one).
+CODE_NAMES = {"sshd_config", "ssh_config", "dockerfile", "containerfile", "jenkinsfile", "makefile", "vagrantfile",
+              "httpd.conf", "apache2.conf", "nginx.conf", "openssl.cnf", "krb5.conf", "ipsec.conf", "strongswan.conf",
+              "haproxy.cfg", "smb.conf", "postfix-main.cf", "main.cf", "master.cf", "dovecot.conf", "ldap.conf",
+              "slapd.conf", "pg_hba.conf", "postgresql.conf", "my.cnf", "redis.conf", "envoy.yaml", "caddyfile",
+              "known_hosts", "authorized_keys", "crypto-policies", "config"}
 CODE_RULES = [
     # name, regex, status, primitive, step
-    ("MD5", r"\bMD5\b|hashlib\.md5|\bmd5\(", "broken", "hash", 5),
-    ("SHA-1", r"\bSHA-?1\b|hashlib\.sha1|\bsha1\(|SHA1with", "broken", "hash", 5),
-    ("DES / 3DES", r"\b3DES\b|\bDESede\b|TripleDES|des-ede3|\bDES/(?:CBC|ECB)", "broken", "block-cipher", 5),
-    ("RC4", r"\bRC4\b|\bARC4\b|ARCFOUR", "broken", "stream-cipher", 5),
-    ("DSA", r"(?<![\w-])DSA\b|dsa\.generate", "broken", "signature", 5),
-    ("Old TLS / SSL", r"\bSSLv[23]\b|TLSv1[._]0|TLSv1[._]1\b|PROTOCOL_TLSv1(?:_1)?\b|TLS1_VERSION\b|TLS1_1_VERSION", "broken", "protocol", 2),
-    ("RSA", r"\bRSA\b|rsa\.generate_private_key|GenerateKey\(rand|PKCS1v15|RSA/ECB|RSA-OAEP", "weak", "pke", 5),
-    ("ECDSA/ECDH P-256", r"secp256r1|prime256v1|\bP-?256\b|SECP256R1|ES256\b", "weak", "signature", 5),
-    ("Ed25519 / X25519", r"(?i)ed25519|x25519|curve25519", "weak", "signature", 5),
-    ("Finite-field DH", r"\bDiffieHellman\b|DH_generate|dh\.generate_parameters|\bffdhe\d+|\bmodp\d{3,4}\b", "weak", "key-agree", 5),
-    ("AES-128", r"(?i)aes-?128|aes_128", "weak", "block-cipher", 5),
-    ("ECDSA/ECDH P-384/P-521", r"secp384r1|secp521r1|\bP-?384\b|\bP-?521\b|ES384\b", "interim", "signature", 5),
-    ("PQC (ML-KEM, ML-DSA, SLH-DSA, LMS, XMSS)", r"(?i)ml-?kem|mlkem|kyber|ml-?dsa|dilithium|slh-?dsa|sphincs|\bLMS\b|\bXMSS\b", "pq", "kem", 5),
+    ("MD5", r"(?i)\bMD5\b|hashlib\.md5|\bmd5\(|hmac-md5", "broken", "hash", 5),
+    ("SHA-1", r"(?i)\bSHA-?1\b|hashlib\.sha1|\bsha1\(|SHA1with|-sha1\b|hmac-sha1", "broken", "hash", 5),
+    ("DES / 3DES", r"(?i)\b3DES\b|\bDESede\b|TripleDES|des-ede3|3des-cbc|\bDES/(?:CBC|ECB)", "broken", "block-cipher", 5),
+    ("RC4", r"(?i)\bRC4\b|\bARC4\b|ARCFOUR", "broken", "stream-cipher", 5),
+    ("DSA", r"(?<![\w-])DSA\b|dsa\.generate|\bssh-dss\b", "broken", "signature", 5),
+    ("Old TLS / SSL",
+     r"\bSSLv[23]\b|TLSv1[._]0|TLSv1[._]1\b|PROTOCOL_TLSv1(?:_1)?\b|TLS1_VERSION\b|TLS1_1_VERSION|"
+     r"tls\.VersionTLS1[01]\b|tls\.VersionSSL30\b|"                      # Go
+     r"SslProtocols\.(?:Ssl2|Ssl3|Tls|Tls11)\b(?!\d)|"                  # .NET
+     r"[\"']TLSv1(?:\.1)?[\"']|[\"']SSLv3[\"']|"                        # Java, Node, configs
+     r"TLSv1_(?:1_)?method|"                                            # OpenSSL / Node
+     r"MinProtocol\s*=\s*TLSv1(?:\.[01])?\b(?!\.[23])|"                 # openssl.cnf
+     r"ssl_protocols[^;\n]*\bTLSv1(?:\.1)?\b(?!\.[23])|"                # nginx
+     r"SSLProtocol[^\n]*[+ ]TLSv1(?:\.1)?\b(?!\.[23])",                 # Apache
+     "broken", "protocol", 2),
+    ("SSH legacy algorithms", r"\bssh-rsa\b|diffie-hellman-group1-sha1|diffie-hellman-group14-sha1|"
+     r"diffie-hellman-group-exchange-sha1|\b(?:aes(?:128|192|256)|blowfish|cast128)-cbc\b|arcfour", "broken", "protocol", 5),
+    ("RSA", r"\bRSA\b|rsa\.generate_private_key|rsa\.GenerateKey|GenerateKey\(rand|PKCS1v15|RSA/ECB|RSA-OAEP|"
+     r"\brsa-sha2-(?:256|512)\b", "weak", "pke", 5),
+    ("ECDSA/ECDH P-256", r"secp256r1|prime256v1|\bP-?256\b|SECP256R1|\bES256\b|elliptic\.P256\(|ecdsa-sha2-nistp256|"
+     r"ecdh-sha2-nistp256", "weak", "signature", 5),
+    ("Ed25519 / X25519", r"(?i)ed25519|x25519(?!mlkem)|curve25519", "weak", "signature", 5),
+    ("Finite-field DH", r"\bDiffieHellman\b|DH_generate|dh\.generate_parameters|\bffdhe\d+|\bmodp\d{3,4}\b|"
+     r"diffie-hellman-group(?:14|15|16|18)-sha(?:256|512)", "weak", "key-agree", 5),
+    ("AES-128", r"(?i)aes-?128|aes_128|aes128-(?:gcm|ctr|cbc)", "weak", "block-cipher", 5),
+    ("SHA-256 (below CNSA SHA-384)", r"(?i)\bSHA-?256\b|hashlib\.sha256|sha256\.(?:New|Sum256)|SHA256with|"
+     r"hmac-sha2-256|\bHS256\b|\bRS256\b|\bPS256\b", "weak", "hash", 5),
+    ("ECDSA/ECDH P-384/P-521", r"secp384r1|secp521r1|\bP-?384\b|\bP-?521\b|\bES384\b|elliptic\.P(?:384|521)\(|"
+     r"ecdsa-sha2-nistp(?:384|521)|ecdh-sha2-nistp(?:384|521)", "interim", "signature", 5),
+    ("AES-256", r"(?i)aes-?256|aes_256|aes256-(?:gcm|ctr)|aes256-gcm@openssh\.com|AES/GCM", "pass", "block-cipher", 5),
+    ("SHA-384 / SHA-512", r"(?i)\bSHA-?(?:384|512)\b|hashlib\.sha(?:384|512)|sha512\.(?:New|Sum384|Sum512)|"
+     r"SHA(?:384|512)with|hmac-sha2-512|\bHS(?:384|512)\b|\bES512\b", "pass", "hash", 5),
+    ("PQC (ML-KEM, ML-DSA, SLH-DSA, LMS, XMSS)", r"(?i)ml-?kem|mlkem|kyber|ml-?dsa|dilithium|slh-?dsa|sphincs|"
+     r"\bLMS\b|\bXMSS\b|sntrup761", "pq", "kem", 5),
 ]
 CODE_RE = [(n, re.compile(r), st, prim, step) for n, r, st, prim, step in CODE_RULES]
+# Below CNSA, but not broken by quantum computers: report at low severity.
+LOW_SEVERITY = {"SHA-256 (below CNSA SHA-384)", "AES-128"}
+
+
+def _is_text(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(4096)
+    except OSError:
+        return False
+    return b"\x00" not in chunk
+
+
+def code_candidate(path: str) -> bool:
+    """Decide whether a file is worth a text scan."""
+    name = os.path.basename(path).lower()
+    ext = os.path.splitext(name)[1]
+    if ext in CODE_EXT or name in CODE_NAMES or name.endswith(".env.example"):
+        return True
+    if name.startswith(("dockerfile", "sshd_config", "ssh_config")) or name.endswith((".conf.d", ".cf")):
+        return True
+    if not ext:                      # extensionless: scripts with a shebang, or plain text configs
+        return _is_text(path)
+    return False
 
 
 def scan_code_dir(res: Results, root: str) -> None:
     hits: dict[str, list[tuple[str, int, str]]] = {}
-    files_scanned = 0
+    stats = {"read": 0, "skipped_type": 0, "skipped_size": 0, "unreadable": 0}
     for path in walk(root):
-        if os.path.splitext(path)[1].lower() not in CODE_EXT:
+        if not code_candidate(path):
+            stats["skipped_type"] += 1
             continue
         try:
-            if os.path.getsize(path) > 1_000_000:
+            if os.path.getsize(path) > 2_000_000:
+                stats["skipped_size"] += 1
                 continue
             text = open(path, "r", encoding="utf-8", errors="ignore").read()
         except OSError:
+            stats["unreadable"] += 1
             continue
-        files_scanned += 1
+        stats["read"] += 1
         for ln, line in enumerate(text.splitlines(), 1):
-            if len(line) > 2000:
+            if len(line) > 4000:
                 continue
             for name, rx, st, prim, step in CODE_RE:
                 if rx.search(line):
                     hits.setdefault(name, []).append((path, ln, line.strip()[:120]))
-    res.notes.append(f"Code scan of {root}: {files_scanned} files read.")
+    res.coverage.append(("Code and config", root, stats))
+    _report_hits(res, hits, root, "code", "Code")
+
+
+def _report_hits(res: Results, hits: dict, root: str, source: str, category: str) -> None:
     for name, rx, st, prim, step in CODE_RE:
         h = hits.get(name)
         if not h:
@@ -969,16 +1033,117 @@ def scan_code_dir(res: Results, root: str) -> None:
         files = sorted({p for p, _, _ in h})
         for p, ln, _ in h[:50]:
             res.add_alg(name, prim, st, p, ln)
-        ex = "; ".join(f"{os.path.relpath(p, root)}:{ln}" for p, ln, _ in h[:5])
-        res.assets.append(Asset("code-usage", root, f"{name}: {len(h)} hits in {len(files)} files (e.g. {ex})", st, "code",
-                                extra={"samples": [{"file": p, "line": ln, "text": s} for p, ln, s in h[:25]]}))
+        ex = "; ".join(f"{os.path.relpath(p, root)}:{ln}" if ln else os.path.relpath(p, root) for p, ln, _ in h[:5])
+        res.assets.append(Asset("code-usage", root, f"[{category}] {name}: {len(h)} hits in {len(files)} files (e.g. {ex})",
+                                st, source, extra={"samples": [{"file": p, "line": ln, "text": s} for p, ln, s in h[:25]]}))
         if st != "pass":
-            res.add_finding(severity=STATUS[st][1] if st != "pq" else "info", nsa_step=step, category="Code",
-                            asset=root, source="code", title=f"{name} used in code ({len(h)} hits, {len(files)} files)",
+            sev = "info" if st == "pq" else ("low" if name in LOW_SEVERITY else STATUS[st][1])
+            res.add_finding(severity=sev, nsa_step=step, category=category,
+                            asset=root, source=source, title=f"{name} found ({len(h)} hits, {len(files)} files)",
                             detail=f"e.g. {ex}",
                             fix=("Already PQC; confirm parameter sets (ML-KEM-1024, ML-DSA-87) and library versions."
                                  if st == "pq" else
                                  "Review each hit. Replace with CNSA algorithms; wrap crypto behind one module for crypto agility."))
+
+
+# --------------------------------------------------------------------------
+# Binaries and firmware (string and embedded-certificate scan)
+# --------------------------------------------------------------------------
+BIN_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf",
+             b"\xfe\xed\xfa\xce", b"\x00asm")
+BIN_EXT = {".bin", ".img", ".fw", ".rom", ".hex", ".elf", ".so", ".dll", ".exe", ".dylib", ".sys", ".ko", ".o",
+           ".a", ".lib", ".efi", ".uf2", ".dfu", ".ipa", ".apk", ".jar", ".war", ".ear", ".class", ".wasm", ".node"}
+ZIP_EXT = {".jar", ".war", ".ear", ".apk", ".ipa", ".aar", ".zip", ".whl", ".nupkg"}
+STR_RE = re.compile(rb"[\x20-\x7e]{6,}")
+LIB_RULES = [
+    # library version strings: (label, regex on bytes, status)
+    ("OpenSSL 0.9.x / 1.0.x (end of life, no TLS 1.3)", rb"OpenSSL 0\.9\.\d+[a-z]?|OpenSSL 1\.0\.\d+[a-z]?", "broken"),
+    ("OpenSSL 1.1.x (end of life, no PQC)", rb"OpenSSL 1\.1\.\d+[a-z]?", "weak"),
+    ("OpenSSL 3.0 to 3.4 (no built-in ML-KEM)", rb"OpenSSL 3\.[0-4]\.\d+", "interim"),
+    ("OpenSSL 3.5+ (ML-KEM and ML-DSA built in)", rb"OpenSSL 3\.(?:[5-9]|\d\d)\.\d+|OpenSSL [4-9]\.\d+\.\d+", "pq"),
+    ("mbed TLS / PolarSSL", rb"[Mm]bed ?TLS[ /-]?\d+\.\d+\.\d+|PolarSSL", "interim"),
+    ("wolfSSL", rb"wolfSSL[ _-]?v?\d+\.\d+\.\d+", "interim"),
+    ("BoringSSL", rb"BoringSSL", "interim"),
+    ("LibreSSL", rb"LibreSSL \d+\.\d+\.\d+", "interim"),
+    ("GnuTLS", rb"GnuTLS \d+\.\d+\.\d+", "interim"),
+    ("liboqs (Open Quantum Safe)", rb"liboqs|OQS_KEM_alg", "pq"),
+    ("Bouncy Castle", rb"org/bouncycastle|BouncyCastle", "interim"),
+]
+LIB_RE = [(n, re.compile(r), st) for n, r, st in LIB_RULES]
+
+
+def _bin_candidate(path: str) -> bool:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in BIN_EXT or ext in ZIP_EXT:
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return False
+    return head.startswith(BIN_MAGIC)
+
+
+def _scan_blob(res: Results, data: bytes, label: str, root: str, hits: dict, libs: dict, seen: set) -> None:
+    for c in load_certs(data):                               # PEM certificates embedded in the binary
+        try:
+            ci = parse_cert(c)
+        except Exception:
+            continue
+        if ci.sha256 not in seen:
+            seen.add(ci.sha256)
+            record_cert(res, ci, f"{label} (embedded)", "binary", "Embedded certificate")
+    for name, rx, st in LIB_RE:
+        m = rx.search(data)
+        if m:
+            libs.setdefault(name, []).append((label, m.group(0).decode("ascii", "replace")))
+    text = b"\n".join(STR_RE.findall(data)).decode("ascii", "replace")
+    for name, rx, st, prim, step in CODE_RE:
+        m = rx.search(text)
+        if m:
+            hits.setdefault(name, []).append((label, 0, m.group(0)[:80]))
+
+
+def scan_bin_dir(res: Results, root: str, max_mb: int) -> None:
+    import zipfile
+    hits: dict[str, list] = {}
+    libs: dict[str, list] = {}
+    seen: set = set()
+    stats = {"read": 0, "skipped_type": 0, "skipped_size": 0, "unreadable": 0}
+    for path in walk(root):
+        if not _bin_candidate(path):
+            stats["skipped_type"] += 1
+            continue
+        try:
+            if os.path.getsize(path) > max_mb * 1_000_000:
+                stats["skipped_size"] += 1
+                continue
+            ext = os.path.splitext(path)[1].lower()
+            if ext in ZIP_EXT and zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path) as z:
+                    for info in z.infolist()[:20000]:
+                        if info.file_size > max_mb * 1_000_000 or info.is_dir():
+                            continue
+                        _scan_blob(res, z.read(info), f"{path}!{info.filename}", root, hits, libs, seen)
+            else:
+                with open(path, "rb") as f:
+                    _scan_blob(res, f.read(), path, root, hits, libs, seen)
+            stats["read"] += 1
+        except Exception:
+            stats["unreadable"] += 1
+    res.coverage.append(("Binaries and firmware", root, stats))
+    for name, rx, st in LIB_RE:
+        found = libs.get(name)
+        if not found:
+            continue
+        ex = "; ".join(f"{os.path.relpath(p.split('!')[0], root)} ({v})" for p, v in found[:5])
+        res.assets.append(Asset("binary-library", root, f"{name}: {len(found)} files (e.g. {ex})", st, "binary"))
+        res.add_alg(name, "other", st, found[0][0])
+        if st in ("broken", "weak", "interim"):
+            res.add_finding(severity=STATUS[st][1], nsa_step=5, category="Binary", asset=root, source="binary",
+                            title=f"Crypto library: {name} ({len(found)} files)", detail=f"e.g. {ex}",
+                            fix="Upgrade to a library with ML-KEM and ML-DSA (for example OpenSSL 3.5+), or ask the vendor for a PQC firmware date.")
+    _report_hits(res, hits, root, "binary", "Binary")
 
 
 # --------------------------------------------------------------------------
@@ -989,17 +1154,23 @@ def readiness_score(res: Results) -> int | None:
     return round(sum(vals) / len(vals)) if vals else None
 
 
+def _cell(v) -> str:
+    """Stop spreadsheet formula injection from server-controlled text (cert names, banners)."""
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
 def write_csvs(res: Results, out: str) -> None:
     with open(os.path.join(out, "findings.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Severity", "NSA step", "Category", "Asset", "Title", "Detail", "Fix", "Source", "Owner", "Status"])
         for x in sorted(res.findings, key=lambda x: (SEV_ORDER[x.severity], x.nsa_step)):
-            w.writerow([x.severity, x.nsa_step, x.category, x.asset, x.title, x.detail, x.fix, x.source, "", "Open"])
+            w.writerow([_cell(c) for c in (x.severity, x.nsa_step, x.category, x.asset, x.title, x.detail, x.fix, x.source, "", "Open")])
     with open(os.path.join(out, "inventory.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Type", "Location", "Summary", "Rating", "Found by", "Owner", "Make/Model/Patch", "Can upgrade?", "Plan"])
         for a in sorted(res.assets, key=lambda a: (a.kind, STATUS_RANK[a.status])):
-            w.writerow([a.kind, a.location, a.summary, STATUS[a.status][0], a.source, "", "", "", ""])
+            w.writerow([_cell(c) for c in (a.kind, a.location, a.summary, STATUS[a.status][0], a.source, "", "", "", "")])
 
 
 def write_cbom(res: Results, out: str, org: str) -> None:
@@ -1131,6 +1302,14 @@ def write_html(res: Results, out: str, meta: dict) -> None:
         p.append(f"<li><b>{e(k)}:</b> {e(str(v))}</li>")
     p.append("</ul>")
 
+    if res.coverage:
+        p.append("<h2>Coverage</h2><p class='mute'>What was read and what was skipped. A clean result only covers what was read: "
+                 "it does not prove a skipped file or system is free of weak crypto.</p>"
+                 "<table><tr><th>Area</th><th>Folder</th><th>Read</th><th>Skipped (type)</th><th>Skipped (size)</th><th>Unreadable</th></tr>")
+        for area, root, st in res.coverage:
+            p.append(f"<tr><td>{e(area)}</td><td class='wrap'>{e(root)}</td><td>{st['read']}</td><td>{st['skipped_type']}</td>"
+                     f"<td>{st['skipped_size']}</td><td>{st['unreadable']}</td></tr>")
+        p.append("</table>")
     p.append("<h2>Top issues</h2><table><tr><th>Severity</th><th>NSA step</th><th>Issue</th><th>Count</th><th>Fix</th></tr>")
     for (s, step, cat, title), xs in top:
         p.append(f"<tr><td>{sev(s)}</td><td>{step}</td><td><b>{e(cat)}</b>: {e(title)}</td><td>{len(xs)}</td>"
@@ -1172,8 +1351,11 @@ def write_html(res: Results, out: str, meta: dict) -> None:
         p.append("</table>")
 
     p.append("<h2>Limits of this scan</h2><ul>"
-             "<li>Firmware, HSMs, VPN appliances, Wi-Fi and identity cards are not scanned. Get written PQC statements from vendors "
-             "(see ASD/CISA/NSA <i>Post-quantum questions to ask your vendors</i>).</li>"
+             "<li><b>A clean result is not proof.</b> Findings are real enough to act on, but anything not read (see Coverage) or "
+             "not matched by a rule can still hold weak crypto.</li>"
+             "<li>Binary and firmware results come from strings and embedded certificates only. Compressed or encrypted firmware, "
+             "algorithms with no readable names, and crypto in hardware are missed. HSMs, VPN appliances, Wi-Fi and identity cards "
+             "need written PQC statements from vendors (see ASD/CISA/NSA <i>Post-quantum questions to ask your vendors</i>).</li>"
              "<li>Code results come from pattern matching. Review each hit; use CBOMkit or sonar-cryptography for deep analysis.</li>"
              "<li>IPsec/IKE, RDP and internal service-to-service traffic need separate checks (traffic sensors, config review).</li>"
              "<li>AWS ratings use policy names; the live TLS results are the ground truth.</li></ul>")
@@ -1291,7 +1473,9 @@ def main(argv=None) -> int:
     g.add_argument("--cidr", action="append", default=[], help="sweep a network for TLS/SSH ports")
     g.add_argument("--ports", default=",".join(map(str, SWEEP_PORTS)), help="ports for --cidr sweep")
     g.add_argument("--cert-dir", action="append", default=[], help="folder to search for certificate files")
-    g.add_argument("--code-dir", action="append", default=[], help="source code folder to search for crypto usage")
+    g.add_argument("--code-dir", action="append", default=[], help="source code or config folder to search for crypto usage")
+    g.add_argument("--bin-dir", action="append", default=[], help="folder of binaries, packages or firmware images to search")
+    g.add_argument("--bin-max-mb", type=int, default=200, help="largest binary to read, in MB (default 200)")
     g.add_argument("--aws", action="store_true", help="scan AWS (read-only) and add its endpoints as targets")
     g.add_argument("--aws-region", action="append", default=[], help="AWS region, repeatable")
     g.add_argument("--aws-profile", help="AWS profile name")
@@ -1308,14 +1492,14 @@ def main(argv=None) -> int:
     o.add_argument("--no-open", action="store_true", help="do not offer to open the report")
     argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args(argv)
-    sources = [args.targets, args.target, args.domain, args.cidr, args.cert_dir, args.code_dir, args.aws]
+    sources = [args.targets, args.target, args.domain, args.cidr, args.cert_dir, args.code_dir, args.bin_dir, args.aws]
     if args.interactive or (not any(sources) and sys.stdin.isatty()):
         try:
             args = ap.parse_args(argv + wizard())
         except KeyboardInterrupt:
             raise SystemExit("\nCancelled.")
 
-    if not any([args.targets, args.target, args.domain, args.cidr, args.cert_dir, args.code_dir, args.aws]):
+    if not any([args.targets, args.target, args.domain, args.cidr, args.cert_dir, args.code_dir, args.bin_dir, args.aws]):
         ap.error("nothing to scan. Give at least one of --target, --targets, --domain, --cidr, --cert-dir, --code-dir, --aws")
 
     out = args.out or f"cnsa-report-{NOW:%Y%m%d-%H%M}"
@@ -1393,8 +1577,11 @@ def main(argv=None) -> int:
         log(f"Searching certificates in {d} ...")
         scan_cert_dir(res, d)
     for d in args.code_dir:
-        log(f"Searching code in {d} ...")
+        log(f"Searching code and configs in {d} ...")
         scan_code_dir(res, d)
+    for d in args.bin_dir:
+        log(f"Searching binaries and firmware in {d} ...")
+        scan_bin_dir(res, d, args.bin_max_mb)
 
     srcs: dict[str, int] = {}
     for t in targets.values():
@@ -1408,6 +1595,8 @@ def main(argv=None) -> int:
         scope["Certificate folders"] = ", ".join(args.cert_dir)
     if args.code_dir:
         scope["Code folders"] = ", ".join(args.code_dir)
+    if args.bin_dir:
+        scope["Binary folders"] = ", ".join(args.bin_dir)
     if args.aws:
         scope["AWS"] = ", ".join(args.aws_region) or "default region"
     scope["PQC TLS testing"] = "enabled" if (ossl and ossl.has_pq) else ("disabled (needs OpenSSL 3.5+)" if ossl else "n/a")
