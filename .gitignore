@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.pyc
+cnsa-report-*/
+.DS_Store

@@ -1,0 +1,138 @@
+# cnsa-scan: Post-Quantum Readiness Scanner
+
+One script that finds where your organization uses cryptography, rates each item against NSA CNSA 2.0 and CNSA 1.0, and writes a full report. It follows NSA PP-26-4956 *Immediate Actions to Push Toward Post-Quantum* (December 2026).
+
+**Only scan systems you own or have written permission to scan.**
+
+## Quick start (interactive)
+
+The launchers check Python, create a private `.venv`, install dependencies, find OpenSSL 3.5+, and start a question-and-answer wizard.
+
+```bash
+# macOS / Linux
+chmod +x run.sh
+./run.sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File .\run.ps1
+```
+
+The wizard asks for permission confirmation, what to scan, and where to save the report. At the end it prints the same scan as a one-line command, so the team can repeat it in a scheduled job without questions. Then it offers to open the report.
+
+You can also start the wizard directly with `python3 cnsa_scan.py` (no flags) or `python3 cnsa_scan.py -i`.
+
+Flags still work through the launchers: `./run.sh --domain acme.com --org Acme`.
+
+## What it checks
+
+| Area | How | NSA step |
+|---|---|---|
+| TLS endpoints | Real handshakes with the `openssl` binary: TLS versions, PQC and classical key exchange groups, cipher suites, full certificate chain | 2, 3, 4 |
+| SSH endpoints | Reads the server's offered algorithms (no login): PQC key exchange, host keys, ciphers | 4, 5 |
+| Certificate files | Finds .pem/.crt/.cer/.der files, rates key, signature, expiry; flags unencrypted private keys (content is not read) | 3, 4 |
+| Source code and configs | Pattern match for RSA, P-256, SHA-1, 3DES, old TLS, ML-KEM, ML-DSA, and more | 2, 5 |
+| AWS (optional) | Read-only: ACM certs, Private CA, load balancer TLS policies, API Gateway, CloudFront | 2, 3, 4 |
+
+## How it finds endpoints
+
+You can combine any of these. All results go into the same scan, and the report shows where each endpoint came from.
+
+| Option | Source | Good for |
+|---|---|---|
+| `--domain acme.com` | Certificate Transparency logs (crt.sh) | External surface, forgotten subdomains |
+| `--cidr 10.0.0.0/24` | TCP check on common TLS/SSH ports | Internal networks |
+| `--aws` | Load balancers, CloudFront, API Gateway, Route 53 | Cloud |
+| `--targets file.txt` | Your own list (CMDB, DNS export, nmap) | Anything else |
+
+Target file format, one per line:
+
+```
+www.acme.com
+api.acme.com:8443
+ssh://bastion.acme.com
+smtp://mail.acme.com          # STARTTLS
+postgres://db.internal:5432   # STARTTLS
+10.0.4.20:636
+```
+
+Ports 25, 587, 110, 143, 21, 5432, 3306, 389 and 5222 use STARTTLS by default. Port 22 is SSH. A network sweep also detects SSH on other ports from its banner.
+
+## Install
+
+```bash
+pip install cryptography          # required
+pip install boto3                 # only for --aws
+```
+
+**OpenSSL 3.5 or newer is required to test PQC key exchange.** With an older version the scan still runs, but it marks PQC as "not tested".
+
+```bash
+openssl version                   # need 3.5+
+# macOS
+brew install openssl@3
+# Linux: check that your distro package is 3.5+, or build OpenSSL 3.5 from source
+```
+
+macOS ships LibreSSL at `/usr/bin/openssl`. Point the script to Homebrew's binary:
+
+```bash
+--openssl /opt/homebrew/opt/openssl@3/bin/openssl
+```
+
+## Run
+
+```bash
+# Public surface of a domain
+python3 cnsa_scan.py --domain acme.com --skip-unresolved --org "Acme"
+
+# Internal network + cert store + code repo
+python3 cnsa_scan.py --cidr 10.10.0.0/22 --cert-dir /etc/ssl --code-dir ~/src/payments --org "Acme"
+
+# AWS, two regions, with a named profile
+python3 cnsa_scan.py --aws --aws-region us-east-1 --aws-region us-west-2 --aws-profile audit --org "Acme"
+
+# Everything
+python3 cnsa_scan.py --targets hosts.txt --domain acme.com --aws --cert-dir ./certs --code-dir ./repo --out acme-dec
+```
+
+Useful options: `--quick` (skip cipher tests, about 3x faster), `--workers 16`, `--timeout 5`, `--max-hosts`.
+
+Exit code: `2` if any critical finding, `1` if any high, `0` otherwise. This lets you use it in CI or a weekly cron job.
+
+## Output (in the --out folder)
+
+| File | Use |
+|---|---|
+| `report.html` | Main report: score, top issues, plan by NSA step, all findings (filterable), full inventory, limits. Open in a browser, print to PDF. |
+| `findings.csv` | Work list. Has empty `Owner` and `Status` columns for tracking. |
+| `inventory.csv` | NSA step 1 list. Fill in `Owner`, `Make/Model/Patch`, `Can upgrade?`, `Plan` to build the step 6 mitigation plan. |
+| `cbom.json` | CycloneDX 1.6 Cryptographic Bill of Materials, for tools that read CBOM. |
+
+## How ratings work
+
+| Rating | Meaning | Examples | Severity |
+|---|---|---|---|
+| CNSA 2.0 | Quantum safe, NSA approved | SecP384r1MLKEM1024, ML-KEM-1024, ML-DSA-87 | pass |
+| PQC, not CNSA 2.0 | Quantum safe, smaller parameters | X25519MLKEM768, ML-DSA-65, mlkem768x25519-sha256 | low |
+| CNSA 1.0 | Approved today, not quantum safe | P-384, RSA-3072+, SHA-384, AES-256 | medium |
+| Not approved | Below CNSA 1.0 | RSA-2048, P-256, X25519, Ed25519, SHA-256 signatures, AES-128 | high |
+| Broken | Must go now | TLS 1.0/1.1, SHA-1, MD5, 3DES, RSA key transport, DSA | critical |
+
+A TLS endpoint with no PQC key exchange gets a **high** finding. Recorded traffic can be decrypted later (harvest now, decrypt later), so key exchange comes first.
+
+The readiness score (0 to 100) is the average of all asset ratings. Use it to track progress between scans, not as a compliance grade.
+
+## Limits
+
+* Firmware, HSMs, VPN appliances, Wi-Fi, smart cards, and IPsec/IKE are not scanned. Ask vendors for written PQC statements.
+* Code results come from pattern matching and include false positives. For deep analysis, use CBOMkit or sonar-cryptography.
+* AWS load balancer ratings use policy names. The live TLS scan of the same endpoint is the ground truth.
+* Removing X25519 and P-256 from public websites can break old clients. Check your client mix first.
+
+## Test
+
+```bash
+python3 test_pq_rules.py
+```
