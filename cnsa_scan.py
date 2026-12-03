@@ -1046,6 +1046,8 @@ def write_cbom(res: Results, out: str, org: str) -> None:
         json.dump(bom, f, indent=2, default=str)
 
 
+LOGO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="44" height="44" style="vertical-align:middle;margin-right:10px" role="img" aria-label="cnsa-scan logo"><g><g stroke="#005F85" stroke-width="1.6" stroke-linecap="round" opacity="0.55"><line x1="34.0" y1="40.5" x2="49.0" y2="40.5"/><line x1="34.0" y1="40.5" x2="39.0" y2="53.5"/><line x1="39.0" y1="53.5" x2="54.0" y2="53.5"/><line x1="39.0" y1="53.5" x2="44.0" y2="66.5"/><line x1="44.0" y1="66.5" x2="59.0" y2="66.5"/><line x1="49.0" y1="40.5" x2="64.0" y2="40.5"/><line x1="49.0" y1="40.5" x2="54.0" y2="53.5"/><line x1="54.0" y1="53.5" x2="69.0" y2="53.5"/><line x1="54.0" y1="53.5" x2="59.0" y2="66.5"/><line x1="59.0" y1="66.5" x2="74.0" y2="66.5"/><line x1="59.0" y1="66.5" x2="64.0" y2="79.5"/><line x1="64.0" y1="79.5" x2="79.0" y2="79.5"/><line x1="64.0" y1="40.5" x2="69.0" y2="53.5"/><line x1="69.0" y1="53.5" x2="84.0" y2="53.5"/><line x1="69.0" y1="53.5" x2="74.0" y2="66.5"/><line x1="74.0" y1="66.5" x2="89.0" y2="66.5"/><line x1="74.0" y1="66.5" x2="79.0" y2="79.5"/><line x1="79.0" y1="79.5" x2="94.0" y2="79.5"/><line x1="84.0" y1="53.5" x2="89.0" y2="66.5"/><line x1="89.0" y1="66.5" x2="94.0" y2="79.5"/></g><g fill="#005F85"><circle cx="34.0" cy="40.5" r="3"/><circle cx="39.0" cy="53.5" r="3"/><circle cx="44.0" cy="66.5" r="3"/><circle cx="49.0" cy="40.5" r="3"/><circle cx="54.0" cy="53.5" r="3"/><circle cx="59.0" cy="66.5" r="3"/><circle cx="64.0" cy="79.5" r="3"/><circle cx="64.0" cy="40.5" r="3"/><circle cx="74.0" cy="66.5" r="3"/><circle cx="79.0" cy="79.5" r="3"/><circle cx="84.0" cy="53.5" r="3"/><circle cx="89.0" cy="66.5" r="3"/><circle cx="94.0" cy="79.5" r="3"/></g><line x1="69.0" y1="53.5" x2="81.0" y2="53.5" stroke="#E8933A" stroke-width="3.6" stroke-linecap="round"/><path d="M77.0 48.5 L83.0 53.5 L77.0 58.5" fill="none" stroke="#E8933A" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="69.0" cy="53.5" r="4.6" fill="#E8933A"/><path d="M64 8 L108 23 V58 C108 87 90 107 64 120 C38 107 20 87 20 58 V23 Z" fill="none" stroke="#005F85" stroke-width="7" stroke-linejoin="round"/></g></svg>'
+
 CSS = """
 :root{--bg:#f7f7f5;--card:#fff;--ink:#1d1d1b;--mute:#6b6b66;--line:#e4e3de;
 --critical:#b42318;--high:#d9480f;--medium:#b7791f;--low:#2f6f9f;--info:#6b6b66;--pass:#2b8a3e}
@@ -1111,7 +1113,7 @@ def write_html(res: Results, out: str, meta: dict) -> None:
 
     p = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
          f"<title>PQC Readiness Report - {e(meta['org'])}</title><style>{CSS}</style></head><body><main>"]
-    p.append(f"<h1>Post-Quantum Readiness Report</h1><div class='mute'>{e(meta['org'])} &middot; scanned "
+    p.append(f"<h1>{LOGO_SVG}Post-Quantum Readiness Report</h1><div class='mute'>{e(meta['org'])} &middot; scanned "
              f"{NOW:%Y-%m-%d %H:%M} UTC &middot; cnsa_scan {VERSION} &middot; {e(meta['openssl'])}</div>")
     p.append("<div class='cards'>")
     p.append(f"<div class='card'><span>Readiness score</span><b>{score if score is not None else '-'}</b>"

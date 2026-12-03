@@ -1,3 +1,12 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/cnsa-scan-logo-dark.svg">
+    <img src="assets/cnsa-scan-logo.svg" alt="cnsa-scan" width="460">
+  </picture>
+</p>
+
+> **Beta.** Feedback welcome. Open an issue if a rating looks wrong.
+
 # cnsa-scan: Post-Quantum Readiness Scanner
 
 One script that finds where your organization uses cryptography, rates each item against NSA CNSA 2.0 and CNSA 1.0, and writes a full report. It follows NSA PP-26-4956 *Immediate Actions to Push Toward Post-Quantum* (December 2026).
