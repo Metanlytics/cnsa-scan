@@ -93,6 +93,123 @@ def test_ssh_cnsa2_names():
     assert P._ssh_rate("ssh-mldsa87", P.SSH_HOSTKEY) == "pass"
 
 
+# --- the "blocked on the ecosystem" verdict -------------------------------
+
+def _ci(**kw):
+    import datetime as dt
+    base = dict(subject="CN=x.example.com", issuer="CN=Some CA", not_before=P.NOW,
+                not_after=P.NOW + dt.timedelta(days=90),
+                key_label="RSA-2048", key_status="weak", sig_label="sha256WithRSA", sig_status="weak",
+                is_ca=False, self_signed=False, sha256="ab", public_ca=False)
+    base.update(kw)
+    return P.CertInfo(**base)
+
+def _cert_finding(ci, role="Leaf"):
+    r = P.Results()
+    P.record_cert(r, ci, "x:443 (chain #0)", "test", role)
+    return [f for f in r.findings if f.category == "Certificate"][0]
+
+def test_public_ca_chain_is_blocked():
+    f = _cert_finding(_ci(is_ca=True, public_ca=True), "Intermediate")
+    assert f.blocked == P.BLOCK_PUBLIC_CA_CHAIN     # not the operator's certificate at all
+
+def test_public_leaf_at_cnsa1_ceiling_is_blocked():
+    f = _cert_finding(_ci(public_ca=True, key_label="ECDSA secp384r1", key_status="interim",
+                          sig_label="ecdsa-with-SHA384", sig_status="interim"))
+    assert f.blocked == P.BLOCK_PUBLIC_CERT
+
+def test_public_leaf_with_weak_key_stays_actionable():
+    f = _cert_finding(_ci(public_ca=True))           # RSA-2048: P-384 is available from public CAs
+    assert f.blocked == ""
+    assert f.severity == "high"
+    assert "P-384" in f.fix
+    assert "platform manages it" in f.fix            # the managed-certificate case
+
+def test_private_root_is_not_blocked():
+    f = _cert_finding(_ci(is_ca=True, self_signed=True, key_label="ECDSA secp384r1", key_status="interim",
+                          sig_label="ecdsa-with-SHA384", sig_status="interim"), "Root CA")
+    assert f.blocked == ""                           # your own root, your own move
+    assert "init-ca" in f.fix                        # and the move is available today
+
+def test_private_leaf_is_pointed_at_init_ca():
+    f = _cert_finding(_ci(key_label="RSA-2048", key_status="weak"))
+    assert f.blocked == ""
+    assert "init-ca" in f.fix
+    assert "You are the CA for this one" in f.fix
+
+def test_browser_facing_hybrid_is_blocked():
+    orig = P.load_certs, P.parse_cert
+    P.load_certs = lambda data: ["leaf"]
+    P.parse_cert = lambda c: _ci(public_ca=True, key_label="ECDSA secp384r1", key_status="interim",
+                                 sig_label="ecdsa-with-SHA384", sig_status="interim")
+    try:
+        r = P.Results()
+        P.scan_tls(r, FakeSSL({"groups": ["X25519MLKEM768", "secp384r1"]}),
+                   P.Target("example.test", 443, "tls", None, "test"), quick=False)
+    finally:
+        P.load_certs, P.parse_cert = orig
+    kem = [f for f in r.findings if f.title.startswith("PQC hybrid")][0]
+    assert kem.blocked == P.BLOCK_BROWSER_KEM
+    assert "Nothing to change today" in kem.fix
+
+def test_private_hybrid_endpoint_stays_actionable():
+    r = P.Results()
+    P.scan_tls(r, FakeSSL({"groups": ["X25519MLKEM768", "secp384r1"]}),
+               P.Target("internal.test", 8443, "tls", None, "test"), quick=False)
+    kem = [f for f in r.findings if f.title.startswith("PQC hybrid")][0]
+    assert kem.blocked == ""                         # no public leaf, so ML-KEM-1024 is available
+    assert "SecP384r1MLKEM1024" in kem.fix
+
+def test_achievable_score_leaves_blocked_out():
+    r = P.Results()
+    r.assets.append(P.Asset("certificate", "theirs", "", "weak", "t", {"blocked": P.BLOCK_PUBLIC_CA_CHAIN}))
+    r.assets.append(P.Asset("certificate", "mine", "", "pass", "t", {}))
+    assert P.readiness_score(r) == 60
+    assert P.achievable_score(r) == 100
+
+# --- the what-to-do-next lanes ------------------------------------------
+
+def _f(cat, title, sev="high", blocked=""):
+    return P.Finding(severity=sev, nsa_step=2, category=cat, asset="a", title=title,
+                     detail="", fix="", blocked=blocked)
+
+def test_lanes():
+    L = P.lane_of
+    assert L(_f("TLS", "Old protocol enabled: TLS 1.0")) == 1
+    assert L(_f("TLS", "TLS 1.3 suites below AES-256: TLS_AES_128_GCM_SHA256")) == 1
+    assert L(_f("TLS", "PQC hybrid enabled but not CNSA 2.0: X25519MLKEM768")) == 1
+    assert L(_f("TLS", "Weak key exchange groups accepted: x25519")) == 2    # breaks old clients
+    assert L(_f("TLS", "No post-quantum key exchange")) == 4                 # stack has no ML-KEM
+    assert L(_f("TLS", "TLS 1.3 not supported")) == 4
+    assert L(_f("SSH", "SSH offers broken algorithms")) == 1
+    assert L(_f("SSH", "SSH host key not CNSA 1.0")) == 2                    # known_hosts churn
+    assert L(_f("SSH", "SSH has no post-quantum key exchange")) == 4
+    assert L(_f("Code", "SHA-1 found (13 hits, 2 files)")) == 3
+    assert L(_f("Binary", "Crypto library: OpenSSL (4 files)")) == 4
+    assert L(_f("Key file", "Unencrypted private key on disk")) == 1
+    assert L(_f("Certificate", "Leaf uses RSA-2048 / sha256WithRSA")) == 5
+    assert L(_f("Certificate", "Expired certificate")) == 1                  # an outage, not an algorithm
+    assert L(_f("Certificate", "Certificate expires within 30 days")) == 1
+    assert L(_f("AWS ELB", "Listener policy X has no CNSA 2.0 key exchange")) == 2
+    assert L(_f("AWS ACM", "ACM certificate uses RSA-2048 / sha256WithRSA")) == 5
+    assert L(_f("Certificate", "Leaf uses RSA-2048 / sha256WithRSA", blocked="x")) == 6   # blocked wins
+
+def test_roadmap_groups_and_orders():
+    r = P.Results()
+    r.findings += [_f("TLS", "Old protocol enabled: TLS 1.0", "critical"),
+                   _f("Code", "SHA-1 found (13 hits, 2 files)", "critical"),
+                   _f("Code", "SHA-1 found (4 hits, 1 files)", "critical"),
+                   _f("TLS", "No post-quantum key exchange", "high"),
+                   _f("TLS", "Endpoint did not answer a TLS handshake", "info")]
+    plan = P.roadmap(r)
+    assert list(plan) == [1, 3, 4]                     # lanes come out in order
+    assert plan[3][0][1] == 2                          # the two SHA-1 hits group into one row
+    assert all(f.severity != "info" for rows in plan.values() for f, _ in rows)
+
+def test_san_and_mldsa_naming():
+    assert P._san(["a.example.com", "10.0.0.5", " "]) == "DNS:a.example.com,IP:10.0.0.5"
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)
