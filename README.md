@@ -109,16 +109,66 @@ python3 cnsa_scan.py --targets hosts.txt --domain acme.com --aws --cert-dir ./ce
 
 Useful options: `--quick` (skip cipher tests, about 3x faster), `--workers 16`, `--timeout 5`, `--max-hosts`.
 
+## Issue your own CNSA 2.0 certificates
+
+Public certificate authorities cannot issue ML-DSA certificates yet, and browsers cannot verify them.
+Neither limit applies where you own the client as well as the server, so an internal service can be
+fully CNSA 2.0 today. `init-ca` creates that PKI:
+
+```bash
+# A private root plus a server certificate, all ML-DSA-87
+python3 cnsa_scan.py init-ca --dir cnsa-pki --host internal.acme.com --name "Acme Internal Root"
+
+# More names, or an IP
+python3 cnsa_scan.py init-ca --dir cnsa-pki --host api.internal.acme.com --host 10.0.4.9
+
+# Renew against the same root
+python3 cnsa_scan.py init-ca --dir cnsa-pki --host internal.acme.com --force
+```
+
+It writes `ca.crt`, `ca.key` (mode 600), the server pair, and a `NOTES.md` with the nginx lines, the
+commands to install the root on Linux, macOS, Windows, Python and Node, and a one-command handshake
+test. Served with `-groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384`, the result is
+ML-KEM-1024, ML-DSA-87 and AES-256-GCM end to end.
+
+Needs OpenSSL 3.5 or later for ML-DSA. **No browser verifies an ML-DSA certificate today**, even from
+a root the machine trusts, so use this for service-to-service traffic, not in front of a browser.
+Clients are bound by the TLS library they link against, not by the `openssl` in your PATH.
+
 Exit code: `2` if any critical finding, `1` if any high, `0` otherwise. This lets you use it in CI or a weekly cron job.
 
 ## Output (in the --out folder)
 
 | File | Use |
 |---|---|
-| `report.html` | Main report: score, top issues, plan by NSA step, all findings (filterable), full inventory, limits. Open in a browser, print to PDF. |
-| `findings.csv` | Work list. Has empty `Owner` and `Status` columns for tracking. |
+| `report.html` | Main report: score, top issues, **what to do next**, plan by NSA step, all findings (filterable), full inventory, limits. Open in a browser, print to PDF. |
+| `findings.csv` | Work list, sorted in roadmap order. `Do next` and `Lane` say which lane each finding is in, `Blocked on` is filled in when nothing can be done yet, `Owner` and `Status` are empty for your tracking. |
 | `inventory.csv` | NSA step 1 list. Fill in `Owner`, `Make/Model/Patch`, `Can upgrade?`, `Plan` to build the step 6 mitigation plan. |
 | `cbom.json` | CycloneDX 1.6 Cryptographic Bill of Materials, for tools that read CBOM. |
+
+## What to do next
+
+The report sorts every finding into six lanes, by what the work is rather than by algorithm, and
+prints them in the order the work has to happen:
+
+| Lane | What it is |
+|---|---|
+| 1. Change a setting | The server already supports something better and nothing breaks. Hours of work. Start here. |
+| 2. Change a setting, check clients first | The same edit, but it can shut out old clients. Check your client mix, then ship. |
+| 3. Fix it in source | Code and configuration in your own repositories. Goes out with your next release. |
+| 4. Upgrade the software first | The endpoint cannot do better until its TLS stack moves. Lane 5 waits on this. |
+| 5. Reissue certificates and keys | After the upgrade lane, so a new certificate lands on a stack that can serve it. |
+| 6. Waiting on someone else | Vendors, managed platforms and the public ecosystem. Track it, do not staff it. |
+
+Lanes are not priorities. Lane 4 blocks lane 5: an endpoint whose TLS library has no ML-KEM cannot
+use a new certificate yet, so issuing one first wastes the change window.
+
+One rule runs through all of it: **key exchange before signatures**. Only confidentiality is
+retroactive. Traffic captured today gets read years later, while a weak signature can only be abused
+once the machine exists. Anyone who starts with certificates has started at the wrong end.
+
+The scan prints the same lanes on the console when it finishes, so you can see where to start
+without opening the report.
 
 ## How ratings work
 
@@ -132,7 +182,23 @@ Exit code: `2` if any critical finding, `1` if any high, `0` otherwise. This let
 
 A TLS endpoint with no PQC key exchange gets a **high** finding. Recorded traffic can be decrypted later (harvest now, decrypt later), so key exchange comes first.
 
-The readiness score (0 to 100) is the average of all asset ratings. Use it to track progress between scans, not as a compliance grade.
+### Blocked on the ecosystem
+
+Some gaps against CNSA 2.0 have no fix available to anyone today. They are reported under **Blocked on
+the ecosystem**, kept out of the severity counts, and given the reason instead of a fix:
+
+| Item | Why nothing closes it |
+|---|---|
+| A publicly trusted certificate already on P-384 or RSA-3072 with SHA-384 | No public CA issues ML-DSA certificates. The CA/Browser Forum has not adopted a ballot permitting them and no browser verifies them. |
+| The CA and root certificates in a public chain | They are the certificate authority's, not yours. Only the CA can change its own algorithms. |
+| A browser-facing endpoint negotiating X25519MLKEM768 | Browsers offer nothing larger, so ML-KEM-1024 cannot be negotiated however the server is configured. |
+
+A weak leaf certificate is **not** blocked, because public CAs do issue P-384 today. Nor is anything on
+a private root, which is yours to reissue: see `init-ca` above.
+
+The readiness score (0 to 100) is the average of all asset ratings. Where blocked items exist, the
+report shows a second score beside it with those assets left out, so progress your team can actually
+make is visible. Use both to track progress between scans, not as a compliance grade.
 
 ## Limits
 

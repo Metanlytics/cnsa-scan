@@ -72,6 +72,35 @@ NSA_STEPS = {
 }
 
 
+# --------------------------------------------------------------------------
+# Gaps nobody can close today, because public CAs and browsers have not
+# shipped the pieces. Reported apart from findings so they do not read as
+# "fix this", which is what sends people hunting for a setting to change.
+# --------------------------------------------------------------------------
+SCT_OID = "1.3.6.1.4.1.11129.2.4.2"   # embedded Certificate Transparency timestamps
+
+PUBLIC_CA_HINTS = ("let's encrypt", "isrg", "internet security research group",
+                   "digicert", "sectigo", "globalsign", "google trust services",
+                   "amazon", "identrust", "entrust", "zerossl", "buypass", "ssl.com", "certum",
+                   "godaddy", "comodo", "rapidssl", "thawte", "geotrust", "actalis", "harica",
+                   "trustwave", "quovadis", "cloudflare", "microsoft", "apple public")
+
+BLOCK_PUBLIC_CERT = (
+    "No publicly trusted CA issues ML-DSA certificates. The CA/Browser Forum has not adopted a "
+    "ballot permitting them (SC-106 was closed unmerged on 2026-10-21) and no browser verifies "
+    "them. P-384 with SHA-384 is the ceiling the public ecosystem offers today."
+)
+BLOCK_PUBLIC_CA_CHAIN = (
+    "This certificate belongs to a public certificate authority, not to you. Only the CA can change "
+    "its own key and signature algorithm, and none can move to ML-DSA before the CA/Browser Forum "
+    "permits it. It is in the inventory because it is part of your chain, not because it is yours to fix."
+)
+BLOCK_BROWSER_KEM = (
+    "Browsers offer X25519MLKEM768 and nothing larger. A browser-facing endpoint cannot "
+    "negotiate the CNSA 2.0 group however it is configured, because no client asks for it."
+)
+
+
 def worst(*statuses: str) -> str:
     vals = [s for s in statuses if s and s != "info"]
     return min(vals, key=lambda s: STATUS_RANK[s]) if vals else "info"
@@ -87,6 +116,7 @@ class Finding:
     detail: str
     fix: str
     source: str = ""
+    blocked: str = ""   # why no action is available today; empty means actionable
 
 
 @dataclass
@@ -237,6 +267,7 @@ class CertInfo:
     is_ca: bool
     self_signed: bool
     sha256: str
+    public_ca: bool = False
 
     @property
     def status(self) -> str:
@@ -271,6 +302,16 @@ def parse_cert(cert: x509.Certificate) -> CertInfo:
         is_ca = cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
     except Exception:
         is_ca = False
+    # Publicly trusted issuance: embedded CT timestamps (only public CAs log) or a known CA name.
+    public_ca = False
+    if cert.subject != cert.issuer:
+        try:
+            cert.extensions.get_extension_for_oid(x509.ObjectIdentifier(SCT_OID))
+            public_ca = True
+        except Exception:
+            iss = (cert.issuer.rfc4514_string() or "").lower()
+            public_ca = any(h in iss for h in PUBLIC_CA_HINTS)
+
     nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=dt.timezone.utc)
     na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=dt.timezone.utc)
     return CertInfo(
@@ -281,6 +322,7 @@ def parse_cert(cert: x509.Certificate) -> CertInfo:
         sig_label=sig_label, sig_status=sig_status,
         is_ca=is_ca, self_signed=cert.subject == cert.issuer,
         sha256=cert.fingerprint(hashes.SHA256()).hex(),
+        public_ca=public_ca,
     )
 
 
@@ -302,9 +344,19 @@ def load_certs(data: bytes) -> list[x509.Certificate]:
     return out
 
 
-def record_cert(res: Results, ci: CertInfo, location: str, source: str, role: str = "") -> None:
+def record_cert(res: Results, ci: CertInfo, location: str, source: str, role: str = "",
+                public_chain: bool = False) -> None:
     step = 3 if (ci.is_ca and ci.self_signed) else 4
     kind = "Root CA" if (ci.is_ca and ci.self_signed) else ("CA" if ci.is_ca else (role or "Certificate"))
+    # Nothing in a public chain above the leaf is the operator's to change. For the leaf, a weak key
+    # is still theirs to fix (public CAs do issue P-384); only the last step to ML-DSA is blocked.
+    public = ci.public_ca or public_chain
+    if public and ci.is_ca:
+        blocked = BLOCK_PUBLIC_CA_CHAIN
+    elif public and ci.status == "interim":
+        blocked = BLOCK_PUBLIC_CERT
+    else:
+        blocked = ""
     kref = res.add_alg(ci.key_label, "signature", ci.key_status, location)
     sref = res.add_alg(ci.sig_label, "signature", ci.sig_status, location)
     res.assets.append(Asset(
@@ -312,18 +364,35 @@ def record_cert(res: Results, ci: CertInfo, location: str, source: str, role: st
         summary=f"{kind}: {ci.subject} | key {ci.key_label} | sig {ci.sig_label} | expires {ci.not_after:%Y-%m-%d}",
         extra={"subject": ci.subject, "issuer": ci.issuer, "not_before": ci.not_before.isoformat(),
                "not_after": ci.not_after.isoformat(), "key_ref": kref, "sig_ref": sref, "sha256": ci.sha256,
-               "role": kind},
+               "role": kind, "blocked": blocked},
     ))
     if ci.status != "pass":
         sev = STATUS[ci.status][1]
-        fix = ("Reissue with ECDSA P-384 or RSA-3072+ and SHA-384 now; move to ML-DSA-87 when clients support it."
-               if ci.status in ("weak", "broken") else
-               "Plan reissue on ML-DSA-87 (or a hybrid chain) once your CA and clients support it.")
-        if step == 3:
-            fix = "Stand up a new root on RSA-3072 or P-384 (NSA base size), plus an ML-DSA-87 root path. " + fix
+        if blocked is BLOCK_PUBLIC_CA_CHAIN:
+            fix = "Nothing to do. Track it only so you can see when your CA moves."
+        elif blocked:
+            fix = ("Nothing to change today. Keep renewal automatic so the CA's first ML-DSA certificate "
+                   "installs itself. Where you control the clients too, issue your own instead: "
+                   "`cnsa_scan.py init-ca --host <name>`.")
+        elif public:
+            # Theirs to sign, but the key type and digest are chosen when you ask for the certificate.
+            fix = ("Reissue with ECDSA P-384 (or RSA-3072+) and SHA-384. Confirm your CA accepts a P-384 "
+                   "end-entity key and that your client mix verifies it. No public CA issues ML-DSA yet, so "
+                   "P-384/SHA-384 is as far as this certificate goes. If a platform manages it for you "
+                   "(a CDN, a load balancer, a PaaS), the key type is theirs to pick: ask them, do not edit "
+                   "the server config.")
+        else:
+            # A private CA: nothing here waits on browsers or the CA/Browser Forum.
+            fix = ("You are the CA for this one, so CNSA 2.0 is available today. Issue ML-DSA-87 with "
+                   "`cnsa_scan.py init-ca --dir <pki> --host <name>` wherever you control the clients as "
+                   "well, and keep a P-384/SHA-384 certificate alongside it for clients that cannot verify "
+                   "ML-DSA yet.")
+            if step == 3:
+                fix = ("Stand up an ML-DSA-87 root with `cnsa_scan.py init-ca`, and keep the existing root on "
+                       "P-384 or RSA-3072 with SHA-384 until every client has moved. " + fix)
         res.add_finding(severity=sev, nsa_step=step, category="Certificate", asset=location, source=source,
                         title=f"{kind} uses {ci.key_label} / {ci.sig_label}",
-                        detail=f"{ci.subject}; rating: {STATUS[ci.status][0]}", fix=fix)
+                        detail=f"{ci.subject}; rating: {STATUS[ci.status][0]}", fix=fix, blocked=blocked)
     days = (ci.not_after - NOW).days
     if days < 0:
         res.add_finding(severity="high", nsa_step=4, category="Certificate", asset=location, source=source,
@@ -650,6 +719,14 @@ def scan_tls(res: Results, ossl: OpenSSL, t: Target, quick: bool) -> None:
                         detail="Host down, filtered, or not TLS on this port.", fix="Confirm the service and re-scan.")
         return
 
+    # A publicly trusted leaf means browsers are the clients, which fixes what can be negotiated.
+    public_leaf = False
+    try:
+        _leaf = load_certs(out.encode())
+        public_leaf = bool(_leaf) and parse_cert(_leaf[0]).public_ca
+    except Exception:
+        public_leaf = False
+
     # versions
     vers = {}
     for v, flags in (("TLS 1.0", ["-tls1", "-cipher", "DEFAULT@SECLEVEL=0"]),
@@ -709,8 +786,12 @@ def scan_tls(res: Results, ossl: OpenSSL, t: Target, quick: bool) -> None:
             statuses.append("pq")
             res.add_finding(severity="low", nsa_step=2, category="TLS", asset=loc, source=t.source,
                             title=f"PQC hybrid enabled but not CNSA 2.0: {', '.join(pq_ok)}",
-                            detail="ML-KEM-768 hybrids protect against quantum attack but CNSA 2.0 requires ML-KEM-1024.",
-                            fix="Add SecP384r1MLKEM1024 first in the group list (RFC 10024 hybrid).")
+                            detail="ML-KEM-768 hybrids protect against quantum attack but CNSA 2.0 requires ML-KEM-1024."
+                                   + (" Recorded traffic is already safe from later decryption." if public_leaf else ""),
+                            fix=("Nothing to change today. Keep the hybrid group enabled; it already stops "
+                                 "harvest now, decrypt later." if public_leaf else
+                                 "Add SecP384r1MLKEM1024 first in the group list (RFC 10024 hybrid)."),
+                            blocked=BLOCK_BROWSER_KEM if public_leaf else "")
         else:
             statuses.append("interim" if not weak_g else "weak")
             res.add_finding(severity="high", nsa_step=2, category="TLS", asset=loc, source=t.source,
@@ -747,7 +828,8 @@ def scan_tls(res: Results, ossl: OpenSSL, t: Target, quick: bool) -> None:
         except Exception as e:
             res.notes.append(f"{loc}: could not parse cert #{i}: {e}")
             continue
-        record_cert(res, ci, f"{loc} (chain #{i})", t.source, "Leaf" if i == 0 else "Intermediate")
+        record_cert(res, ci, f"{loc} (chain #{i})", t.source, "Leaf" if i == 0 else "Intermediate",
+                    public_chain=public_leaf and i > 0)
         if i == 0:
             statuses.append(ci.status)
 
@@ -756,7 +838,8 @@ def scan_tls(res: Results, ossl: OpenSSL, t: Target, quick: bool) -> None:
         "tls-endpoint", loc, f"{', '.join(accepted) or 'none'} | default group {neg_group} | "
         f"PQ groups: {', '.join(pq_ok) or ('none' if ossl.has_pq else 'not tested')}",
         worst(*statuses) if statuses else "info", t.source,
-        extra={"versions": vers, "groups": groups, "suites": suites, "tls12": tls12, "default_group": neg_group},
+        extra={"versions": vers, "groups": groups, "suites": suites, "tls12": tls12, "default_group": neg_group,
+               "blocked": BLOCK_BROWSER_KEM if (public_leaf and worst(*statuses) == "pq") else ""},
     ))
 
 
@@ -1149,8 +1232,91 @@ def scan_bin_dir(res: Results, root: str, max_mb: int) -> None:
 # --------------------------------------------------------------------------
 # Outputs
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# What to do next
+#
+# Findings sorted into lanes by what the work actually is, in the order the
+# work has to happen. The ordering rule across all of it: key exchange before
+# signatures. Only confidentiality is retroactive, because traffic captured
+# today gets read later, while a weak signature can only be abused once the
+# machine exists. Anyone who starts with certificates started at the wrong end.
+# --------------------------------------------------------------------------
+LANES = {
+    1: ("Change a setting",
+        "The server already supports something better and nothing breaks. Hours of work. Start here."),
+    2: ("Change a setting, check clients first",
+        "The same edit, but it can shut out old clients. Check your client mix, then ship it."),
+    3: ("Fix it in source",
+        "Code and configuration in your own repositories. Goes out with your next release."),
+    4: ("Upgrade the software first",
+        "The endpoint cannot do better until its TLS stack moves. Certificates below wait on this lane."),
+    5: ("Reissue certificates and keys",
+        "Do these after the upgrade lane, so a new certificate lands on a stack that can serve it. "
+        "Where you control the clients too, `cnsa_scan.py init-ca` issues ML-DSA-87 today."),
+    6: ("Waiting on someone else",
+        "Vendors, managed platforms and the public ecosystem. Track it, do not staff it."),
+}
+
+
+def lane_of(f: Finding) -> int:
+    """Which lane a finding belongs in. First match wins."""
+    if f.blocked:
+        return 6
+    t, c = f.title, f.category
+    if c == "Certificate":
+        # An expired certificate is an outage, not an algorithm change. It jumps the queue.
+        return 1 if (t.startswith("Expired") or t.startswith("Certificate expires")) else 5
+    if c == "Key file":
+        return 1
+    if c == "Code":
+        return 3
+    if c == "Binary":
+        return 4            # a crypto library version: the work is an upgrade
+    if c.startswith("AWS"):
+        return 2 if ("TLS 1.0" in t or "old TLS" in t or t.startswith("Listener policy")) else 5
+    if c == "SSH":
+        if t.startswith("SSH has no post-quantum"):
+            return 4        # needs a newer OpenSSH
+        if t.startswith("SSH host key"):
+            return 2        # clients see a changed host key
+        return 1
+    if c == "TLS":
+        if t.startswith("Weak key exchange groups"):
+            return 2        # removing X25519/P-256 can break old clients
+        if t.startswith("No post-quantum key exchange") or t.startswith("TLS 1.3 not supported"):
+            return 4        # the stack has no ML-KEM at all
+        return 1            # protocol, suite and group-order edits
+    return 1
+
+
+def roadmap(res: Results) -> dict[int, list[tuple[Finding, int]]]:
+    """Lane number -> [(representative finding, how many like it)], worst first."""
+    out: dict[int, dict[tuple, list[Finding]]] = {}
+    for f in res.findings:
+        if f.severity in ("info", "pass"):
+            continue
+        key = (f.severity, f.category, re.sub(r"\(\d+ hits.*\)", "", f.title).strip())
+        out.setdefault(lane_of(f), {}).setdefault(key, []).append(f)
+    return {ln: [(v[0], len(v)) for _, v in sorted(g.items(), key=lambda kv: (SEV_ORDER[kv[0][0]], -len(kv[1])))]
+            for ln, g in sorted(out.items())}
+
+
 def readiness_score(res: Results) -> int | None:
     vals = [STATUS[a.status][2] for a in res.assets if STATUS[a.status][2] is not None]
+    return round(sum(vals) / len(vals)) if vals else None
+
+
+def severity_counts(res: Results) -> dict[str, int]:
+    """Findings per severity, leaving out blocked ones: they drive the console line and the exit code,
+    and a gap nobody can close must not fail a CI build on every run."""
+    return {s: sum(1 for x in res.findings if x.severity == s and not x.blocked)
+            for s in ("critical", "high", "medium", "low")}
+
+
+def achievable_score(res: Results) -> int | None:
+    """Same average, leaving out assets whose only remaining gap nobody can close yet."""
+    vals = [STATUS[a.status][2] for a in res.assets
+            if STATUS[a.status][2] is not None and not a.extra.get("blocked")]
     return round(sum(vals) / len(vals)) if vals else None
 
 
@@ -1163,14 +1329,20 @@ def _cell(v) -> str:
 def write_csvs(res: Results, out: str) -> None:
     with open(os.path.join(out, "findings.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["Severity", "NSA step", "Category", "Asset", "Title", "Detail", "Fix", "Source", "Owner", "Status"])
-        for x in sorted(res.findings, key=lambda x: (SEV_ORDER[x.severity], x.nsa_step)):
-            w.writerow([_cell(c) for c in (x.severity, x.nsa_step, x.category, x.asset, x.title, x.detail, x.fix, x.source, "", "Open")])
+        w.writerow(["Do next", "Lane", "Severity", "NSA step", "Category", "Asset", "Title", "Detail", "Fix",
+                    "Source", "Owner", "Status", "Blocked on"])
+        for x in sorted(res.findings, key=lambda x: (lane_of(x), SEV_ORDER[x.severity], x.nsa_step)):
+            ln = lane_of(x)
+            w.writerow([_cell(c) for c in (ln, LANES[ln][0], x.severity, x.nsa_step, x.category, x.asset, x.title,
+                                           x.detail, x.fix, x.source, "",
+                                           "Blocked" if x.blocked else "Open", x.blocked)])
     with open(os.path.join(out, "inventory.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["Type", "Location", "Summary", "Rating", "Found by", "Owner", "Make/Model/Patch", "Can upgrade?", "Plan"])
+        w.writerow(["Type", "Location", "Summary", "Rating", "Found by", "Owner", "Make/Model/Patch", "Can upgrade?",
+                    "Plan", "Blocked on"])
         for a in sorted(res.assets, key=lambda a: (a.kind, STATUS_RANK[a.status])):
-            w.writerow([_cell(c) for c in (a.kind, a.location, a.summary, STATUS[a.status][0], a.source, "", "", "", "")])
+            w.writerow([_cell(c) for c in (a.kind, a.location, a.summary, STATUS[a.status][0], a.source, "", "", "", "",
+                                           a.extra.get("blocked", ""))])
 
 
 def write_cbom(res: Results, out: str, org: str) -> None:
@@ -1247,8 +1419,11 @@ def write_html(res: Results, out: str, meta: dict) -> None:
     e = html.escape
     counts = {s: 0 for s in SEV_ORDER}
     for x in res.findings:
-        counts[x.severity] += 1
+        if not x.blocked:
+            counts[x.severity] += 1
+    stuck = [x for x in res.findings if x.blocked]
     score = readiness_score(res)
+    reachable = achievable_score(res)
     kinds = {}
     for a in res.assets:
         kinds.setdefault(a.kind, []).append(a)
@@ -1268,7 +1443,7 @@ def write_html(res: Results, out: str, meta: dict) -> None:
     # top issues grouped
     groups: dict[tuple, list[Finding]] = {}
     for x in res.findings:
-        if x.severity in ("info", "pass"):
+        if x.severity in ("info", "pass") or x.blocked:
             continue
         title = re.sub(r"\(\d+ hits.*\)", "", x.title).strip()
         groups.setdefault((x.severity, x.nsa_step, x.category, title), []).append(x)
@@ -1277,7 +1452,8 @@ def write_html(res: Results, out: str, meta: dict) -> None:
     # per NSA step
     by_step = {k: [] for k in NSA_STEPS}
     for x in res.findings:
-        by_step[x.nsa_step].append(x)
+        if not x.blocked:
+            by_step[x.nsa_step].append(x)
 
     def sev(s):
         return f'<span class="sev {s}">{e(s)}</span>'
@@ -1289,13 +1465,20 @@ def write_html(res: Results, out: str, meta: dict) -> None:
     p.append("<div class='cards'>")
     p.append(f"<div class='card'><span>Readiness score</span><b>{score if score is not None else '-'}</b>"
              f"<span>of 100</span></div>")
+    if reachable is not None and reachable != score:
+        p.append(f"<div class='card'><span>Score you control</span><b>{reachable}</b>"
+                 f"<span>blocked items left out</span></div>")
     for s in ("critical", "high", "medium", "low"):
         p.append(f"<div class='card'><span>{s}</span><b style='color:var(--{s})'>{counts[s]}</b><span>findings</span></div>")
+    if stuck:
+        p.append(f"<div class='card'><span>blocked</span><b>{len(stuck)}</b><span>no action today</span></div>")
     p.append(f"<div class='card'><span>Assets</span><b>{len(res.assets)}</b><span>in inventory</span></div></div>")
     p.append(f"<div class='bar'>{bar}</div><div class='mute' style='font-size:12px'>{legend}</div>")
     p.append("<p class='mute'>Ratings follow NSA CNSA 2.0 (quantum safe) and CNSA 1.0 (approved now, not quantum safe), "
              "per NSA PP-26-4956 <i>Immediate Actions to Push Toward Post-Quantum</i>. The score is a simple average "
-             "of asset ratings, for tracking progress between scans.</p>")
+             "of asset ratings, for tracking progress between scans." +
+             (" Items listed under <i>Blocked on the ecosystem</i> are rated but kept out of the severity counts "
+              "and out of the second score, because no configuration change closes them." if stuck else "") + "</p>")
 
     p.append("<h2>Scope</h2><ul>")
     for k, v in meta["scope"].items():
@@ -1317,6 +1500,40 @@ def write_html(res: Results, out: str, meta: dict) -> None:
     if not top:
         p.append("<tr><td colspan=5 class='mute'>No issues above info level.</td></tr>")
     p.append("</table>")
+
+    plan = roadmap(res)
+    if plan:
+        p.append("<h2>What to do next</h2><p class='mute'>Every finding above info level, sorted by what the work "
+                 "actually is, in the order the work has to happen. Lanes are not priorities: lane 4 blocks lane 5, "
+                 "so an endpoint whose TLS stack has no ML-KEM cannot use a new certificate yet. One rule runs "
+                 "through all of it: <b>key exchange before signatures</b>. Only confidentiality is retroactive. "
+                 "Traffic captured today gets read later, while a weak signature can only be abused once the machine "
+                 "exists.</p>")
+        p.append("<table><tr><th>Do next</th><th>Severity</th><th>Issue</th><th>Items</th><th>Action</th></tr>")
+        for ln, rows in plan.items():
+            name, why = LANES[ln]
+            p.append(f"<tr><td colspan=5 style='background:var(--paper,#f4f4f5)'><b>{ln}. {e(name)}</b> "
+                     f"<span class='mute'>&middot; {e(why)}</span></td></tr>")
+            for f, cnt in rows:
+                act = "see Blocked on the ecosystem below" if ln == 6 else f.fix
+                p.append(f"<tr><td></td><td>{sev(f.severity)}</td><td><b>{e(f.category)}</b>: {e(f.title)}</td>"
+                         f"<td>{cnt}</td><td class='wrap'>{e(act)}</td></tr>")
+        p.append("</table>")
+
+    if stuck:
+        bl: dict[tuple, list[Finding]] = {}
+        for x in stuck:
+            bl.setdefault((x.category, re.sub(r"\(\d+ hits.*\)", "", x.title).strip(), x.blocked), []).append(x)
+        p.append("<h2>Blocked on the ecosystem</h2><p class='mute'>Real gaps against CNSA 2.0 with no action available "
+                 "today. They are not misconfiguration and no setting closes them: the missing pieces belong to "
+                 "browsers and public certificate authorities. Left out of the severity counts above so they do not "
+                 "compete with work your team can do. Where you control both the client and the server, you are not "
+                 "waiting on anyone: <code>cnsa_scan.py init-ca</code> issues ML-DSA-87 certificates from your own "
+                 "root.</p><table><tr><th>Area</th><th>Gap</th><th>Assets</th><th>Waiting on</th></tr>")
+        for (cat, title, why), xs in sorted(bl.items(), key=lambda kv: -len(kv[1])):
+            p.append(f"<tr><td>{e(cat)}</td><td><b>{e(title)}</b></td><td>{len(xs)}</td>"
+                     f"<td class='wrap'>{e(why)}</td></tr>")
+        p.append("</table>")
 
     p.append("<h2>Plan by NSA step</h2><table><tr><th>Step</th><th>Action</th><th>Open findings</th><th>Worst</th></tr>")
     for k, name in NSA_STEPS.items():
@@ -1463,9 +1680,217 @@ def wizard() -> list[str]:
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# init-ca: a private CNSA 2.0 CA
+#
+# Public CAs cannot issue ML-DSA certificates and browsers cannot verify them.
+# Neither limit applies where you own the client and the server, so an internal
+# service can be fully CNSA 2.0 today. This issues that PKI.
+# --------------------------------------------------------------------------
+LEAF_EXT = """basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth,clientAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+subjectAltName={san}
+"""
+
+
+def _ossl_run(cmd: list[str], what: str) -> str:
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise SystemExit(f"{what} failed:\n{(p.stderr or p.stdout).strip()}")
+    return p.stdout
+
+
+def _ossl_mldsa(path: str | None) -> tuple[str, str]:
+    """Return (openssl path, version text), or exit if it cannot do ML-DSA-87."""
+    exe = path or shutil.which("openssl")
+    if not exe:
+        raise SystemExit("openssl binary not found. Install OpenSSL 3.5+ or pass --openssl PATH.")
+    ver = subprocess.run([exe, "version"], capture_output=True, text=True).stdout.strip()
+    sigs = subprocess.run([exe, "list", "-signature-algorithms"], capture_output=True, text=True).stdout.upper()
+    if "ML-DSA-87" not in sigs:
+        hint = ("macOS: brew install openssl@3 and pass --openssl /opt/homebrew/opt/openssl@3/bin/openssl"
+                if sys.platform == "darwin" else "Install OpenSSL 3.5 or later and pass --openssl PATH")
+        raise SystemExit(f"{ver or exe} cannot issue ML-DSA certificates. ML-DSA needs OpenSSL 3.5+.\n{hint}")
+    return exe, ver
+
+
+def _san(hosts: list[str]) -> str:
+    parts = []
+    for h in hosts:
+        h = h.strip()
+        if not h:
+            continue
+        try:
+            ipaddress.ip_address(h)
+            parts.append(f"IP:{h}")
+        except ValueError:
+            parts.append(f"DNS:{h}")
+    return ",".join(parts)
+
+
+def init_ca(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="cnsa_scan.py init-ca",
+        description="Create a private CNSA 2.0 certificate authority (ML-DSA-87) and issue server certificates "
+                    "from it. For systems where you control both the client and the server.",
+        epilog="Only issue certificates for systems you own. The root key this writes can impersonate every name "
+               "you sign with it: keep ca.key off shared drives and out of git.")
+    ap.add_argument("--host", action="append", default=[],
+                    help="DNS name or IP for the server certificate, repeatable. Omit to create the root only.")
+    ap.add_argument("--dir", default="cnsa-pki", help="output folder (default cnsa-pki)")
+    ap.add_argument("--name", default="CNSA 2.0 Internal Root", help="root CA common name")
+    ap.add_argument("--days", type=int, default=365, help="server certificate lifetime (default 365)")
+    ap.add_argument("--ca-days", type=int, default=3650, help="root lifetime (default 3650)")
+    ap.add_argument("--openssl", help="path to an OpenSSL 3.5+ binary")
+    ap.add_argument("--force", action="store_true", help="overwrite an existing server certificate")
+    a = ap.parse_args(argv)
+
+    exe, ver = _ossl_mldsa(a.openssl)
+    d = a.dir
+    os.makedirs(d, exist_ok=True)
+    ca_key, ca_crt = os.path.join(d, "ca.key"), os.path.join(d, "ca.crt")
+    made_root = False
+
+    if os.path.exists(ca_key) and os.path.exists(ca_crt):
+        print(f"[cnsa_scan] reusing the root already in {d}", file=sys.stderr)
+    elif os.path.exists(ca_key) or os.path.exists(ca_crt):
+        raise SystemExit(f"{d} has half a root in it (one of ca.key / ca.crt). Move it aside and re-run.")
+    else:
+        _ossl_run([exe, "genpkey", "-algorithm", "ML-DSA-87", "-out", ca_key], "root key generation")
+        os.chmod(ca_key, 0o600)
+        _ossl_run([exe, "req", "-x509", "-new", "-key", ca_key, "-out", ca_crt, "-days", str(a.ca_days),
+                   "-subj", f"/CN={a.name}",
+                   "-addext", "basicConstraints=critical,CA:TRUE",
+                   "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                   "-addext", "subjectKeyIdentifier=hash"], "root certificate")
+        made_root = True
+        print(f"[cnsa_scan] root created: {ca_crt}", file=sys.stderr)
+
+    leaf = ""
+    if a.host:
+        san = _san(a.host)
+        if not san:
+            raise SystemExit("--host gave no usable DNS name or IP.")
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", a.host[0]).strip("-") or "server"
+        key, csr, crt = (os.path.join(d, base + x) for x in (".key", ".csr", ".crt"))
+        if os.path.exists(crt) and not a.force:
+            raise SystemExit(f"{crt} exists. Pass --force to replace it, or use a different --host order.")
+        _ossl_run([exe, "genpkey", "-algorithm", "ML-DSA-87", "-out", key], "server key generation")
+        os.chmod(key, 0o600)
+        _ossl_run([exe, "req", "-new", "-key", key, "-out", csr, "-subj", f"/CN={a.host[0]}"], "server CSR")
+        ext = os.path.join(d, base + ".ext")
+        with open(ext, "w") as f:
+            f.write(LEAF_EXT.format(san=san))
+        _ossl_run([exe, "x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+                   "-out", crt, "-days", str(a.days), "-extfile", ext], "server certificate")
+        os.remove(ext)
+        os.remove(csr)
+        leaf = crt
+        print(f"[cnsa_scan] server certificate: {crt}  ({san})", file=sys.stderr)
+
+    notes = os.path.join(d, "NOTES.md")
+    with open(notes, "w") as f:
+        f.write(_ca_notes(exe, ver, d, a, leaf))
+    print(f"[cnsa_scan] what to do next: {notes}", file=sys.stderr)
+    if made_root:
+        print("[cnsa_scan] ca.key is a root key. Anyone holding it can impersonate every name you sign.",
+              file=sys.stderr)
+    print("[cnsa_scan] Browsers do not verify ML-DSA certificates yet, so do not put this in front of a "
+          "browser-facing service. See NOTES.md.", file=sys.stderr)
+    return 0
+
+
+def _ca_notes(exe: str, ver: str, d: str, a, leaf: str) -> str:
+    base = os.path.basename(leaf)[:-4] if leaf else ""
+    verify = (f"{exe} verify -CAfile {d}/ca.crt {leaf}" if leaf else f"{exe} x509 -in {d}/ca.crt -noout -text")
+    serve = (f"""{exe} s_server -accept 8443 -cert {d}/{base}.crt -key {d}/{base}.key \\
+  -groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384 -www
+
+{exe} s_client -connect 127.0.0.1:8443 -CAfile {d}/ca.crt -groups MLKEM1024 \\
+  </dev/null 2>/dev/null | grep -E 'signature type|group|Cipher is|Verify return'
+""" if leaf else "")
+    return f"""# Private CNSA 2.0 PKI
+
+Created by cnsa_scan {VERSION} on {NOW:%Y-%m-%d %H:%M} UTC using {ver or exe}.
+
+| File | What it is |
+|---|---|
+| `ca.key` | root private key, ML-DSA-87, mode 600. Anyone with it can impersonate every name you sign. Never commit it. |
+| `ca.crt` | root certificate, valid {a.ca_days} days. This is the file you install on clients. |
+{f"| `{base}.key` | server private key, ML-DSA-87, mode 600 |" if leaf else ""}
+{f"| `{base}.crt` | server certificate, valid {a.days} days |" if leaf else ""}
+
+This is CNSA 2.0 end to end: ML-DSA-87 signatures, and ML-KEM-1024 for the key exchange when you
+set the group below. Nothing here waits on a public CA, because you are the CA.
+
+## Check it
+
+```
+{verify}
+```
+
+{f"## Run it and see the handshake{chr(10)}{chr(10)}```{chr(10)}{serve}```{chr(10)}" if leaf else ""}
+Expect `Peer signature type: mldsa87`, `Negotiated TLS1.3 group: MLKEM1024`,
+`Cipher is TLS_AES_256_GCM_SHA384` and `Verify return code: 0 (ok)`.
+
+## Read this before you deploy it
+
+**No browser verifies an ML-DSA certificate today**, even from a root the machine trusts. Chrome is
+expected to accept ML-DSA trust anchors for private PKI in a later release. Until it ships, put this
+in front of machine-to-machine traffic only: service to service calls, internal APIs, agents,
+message buses, anything where both ends are software you control and can point at `ca.crt`.
+
+Clients need a TLS stack that speaks ML-DSA. OpenSSL 3.5+ does. A program is bound by whatever
+library it links against, not by the `openssl` in your PATH, so check each one rather than assuming.
+
+For a service that has to serve both, issue a P-384 certificate from your usual CA as well and
+configure both, letting each client negotiate what it can.
+
+## nginx
+
+```
+ssl_certificate     {d}/{base or 'server'}.crt;
+ssl_certificate_key {d}/{base or 'server'}.key;
+ssl_protocols       TLSv1.3;
+ssl_ecdh_curve      MLKEM1024;
+ssl_conf_command    Ciphersuites TLS_AES_256_GCM_SHA384;
+```
+
+nginx has to be built against OpenSSL 3.5+ for those last two lines. `nginx -V` prints what it used.
+
+## Installing the root on clients
+
+- Linux: copy `ca.crt` to `/usr/local/share/ca-certificates/` and run `update-ca-certificates`
+- macOS: `sudo security add-trusted-cert -d -k /Library/Keychains/System.keychain {d}/ca.crt`
+- Windows: `certutil -addstore -f Root {d}\\ca.crt`
+- Python: `ssl.create_default_context(cafile="{d}/ca.crt")`
+- Node: `NODE_EXTRA_CA_CERTS={d}/ca.crt`
+
+Each of those trusts this root for every name it signs. Install it only on machines you administer.
+
+## Renewal
+
+Server certificates last {a.days} days. Re-issue with the same command; the root is reused:
+
+```
+python3 cnsa_scan.py init-ca --dir {d} --host {a.host[0] if a.host else 'internal.example.com'} --force
+```
+
+Then scan it, to confirm from the outside what it actually negotiates:
+
+```
+python3 cnsa_scan.py --target {(a.host[0] + ':8443') if a.host else 'internal.example.com:443'}
+```
+"""
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Post-quantum crypto readiness scanner (NSA CNSA 2.0).",
-                                 epilog="Only scan systems you own or have written permission to scan.")
+                                 epilog="Only scan systems you own or have written permission to scan. "
+                                        "Run `cnsa_scan.py init-ca --help` to create a private CNSA 2.0 CA.")
     g = ap.add_argument_group("what to scan")
     g.add_argument("--targets", action="append", default=[], help="file with host[:port] or scheme://host:port per line")
     g.add_argument("--target", action="append", default=[], help="single target, repeatable")
@@ -1491,6 +1916,8 @@ def main(argv=None) -> int:
     o.add_argument("-i", "--interactive", action="store_true", help="ask questions instead of using flags")
     o.add_argument("--no-open", action="store_true", help="do not offer to open the report")
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "init-ca":
+        return init_ca(argv[1:])
     args = ap.parse_args(argv)
     sources = [args.targets, args.target, args.domain, args.cidr, args.cert_dir, args.code_dir, args.bin_dir, args.aws]
     if args.interactive or (not any(sources) and sys.stdin.isatty()):
@@ -1606,8 +2033,12 @@ def main(argv=None) -> int:
     write_csvs(res, out)
     write_cbom(res, out, args.org)
     write_html(res, out, meta)
-    c = {s: sum(1 for x in res.findings if x.severity == s) for s in ("critical", "high", "medium", "low")}
+    c = severity_counts(res)
     log(f"Done. {len(res.assets)} assets, findings: {c}. Score {readiness_score(res)}.")
+    plan = roadmap(res)
+    for ln in sorted(plan):
+        items = sum(cnt for _, cnt in plan[ln])
+        log(f"  {ln}. {LANES[ln][0]}: {items}")
     report = os.path.abspath(os.path.join(out, 'report.html'))
     log(f"Report: {report}")
     if sys.stdin.isatty() and not args.no_open and _yes("Open the report in your browser?", True):
