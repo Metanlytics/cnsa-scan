@@ -167,6 +167,15 @@ def test_achievable_score_leaves_blocked_out():
     assert P.readiness_score(r) == 60
     assert P.achievable_score(r) == 100
 
+def test_blocked_findings_leave_exit_code_counts():
+    r = P.Results()
+    r.findings += [P.Finding(severity="high", nsa_step=4, category="Certificate", asset="chain #1",
+                             title="CA uses RSA-2048 / sha256WithRSA", detail="", fix="",
+                             blocked=P.BLOCK_PUBLIC_CA_CHAIN),
+                   P.Finding(severity="low", nsa_step=2, category="TLS", asset="a",
+                             title="Weak TLS 1.2 cipher suites accepted", detail="", fix="")]
+    assert P.severity_counts(r) == {"critical": 0, "high": 0, "medium": 0, "low": 1}
+
 # --- the what-to-do-next lanes ------------------------------------------
 
 def _f(cat, title, sev="high", blocked=""):

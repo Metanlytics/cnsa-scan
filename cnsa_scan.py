@@ -1306,6 +1306,13 @@ def readiness_score(res: Results) -> int | None:
     return round(sum(vals) / len(vals)) if vals else None
 
 
+def severity_counts(res: Results) -> dict[str, int]:
+    """Findings per severity, leaving out blocked ones: they drive the console line and the exit code,
+    and a gap nobody can close must not fail a CI build on every run."""
+    return {s: sum(1 for x in res.findings if x.severity == s and not x.blocked)
+            for s in ("critical", "high", "medium", "low")}
+
+
 def achievable_score(res: Results) -> int | None:
     """Same average, leaving out assets whose only remaining gap nobody can close yet."""
     vals = [STATUS[a.status][2] for a in res.assets
@@ -2026,7 +2033,7 @@ def main(argv=None) -> int:
     write_csvs(res, out)
     write_cbom(res, out, args.org)
     write_html(res, out, meta)
-    c = {s: sum(1 for x in res.findings if x.severity == s) for s in ("critical", "high", "medium", "low")}
+    c = severity_counts(res)
     log(f"Done. {len(res.assets)} assets, findings: {c}. Score {readiness_score(res)}.")
     plan = roadmap(res)
     for ln in sorted(plan):
