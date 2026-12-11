@@ -219,6 +219,149 @@ def test_san_and_mldsa_naming():
     assert P._san(["a.example.com", "10.0.0.5", " "]) == "DNS:a.example.com,IP:10.0.0.5"
 
 
+# --- machine credentials: certificate lifetime and IAM key age -----------------
+
+import base64 as _b64, datetime as _dt, json as _json, os as _os, subprocess as _sp, tempfile as _tf, time as _time
+
+def _life(days, is_ca=False, public=False, age=10):
+    nb = P.NOW - _dt.timedelta(days=age)
+    return P.CertInfo(subject="CN=svc", issuer="CN=Internal CA", not_before=nb, not_after=nb + _dt.timedelta(days=days),
+                      key_label="EC P-384", key_status="pass", sig_label="ecdsa-with-SHA384", sig_status="pass",
+                      is_ca=is_ca, self_signed=False, sha256="00", public_ca=public)
+
+def _titles(r):
+    return [f.title for f in r.findings]
+
+def test_long_lived_private_cert_is_flagged():
+    r = P.Results(); P.record_cert(r, _life(365), "svc.internal:443", "cli")
+    f = [x for x in r.findings if x.title.startswith("Long-lived certificate")]
+    assert f and f[0].title == "Long-lived certificate: 365 days" and f[0].severity == "low"
+    assert P.lane_of(f[0]) == 5
+
+def test_short_public_ca_and_firmware_certs_are_not_flagged():
+    for ci, src in ((_life(90), "cli"), (_life(365, public=True), "cli"), (_life(3650, is_ca=True), "cli"), (_life(3650), "binary")):
+        r = P.Results(); P.record_cert(r, ci, "x", src)
+        assert not any(t.startswith("Long-lived") for t in _titles(r)), (ci, src)
+
+def test_init_ca_defaults_to_short_lived_certs():
+    assert P.MAX_PRIVATE_CERT_DAYS == 90
+
+class _FakeIAM:
+    def __init__(self, keys, root_keys=0): self.keys, self.root = keys, root_keys
+    def client(self, name): return self
+    def get_account_summary(self): return {"SummaryMap": {"AccountAccessKeysPresent": self.root}}
+    def get_paginator(self, op):
+        class Pg:
+            def paginate(_): return [{"Users": [{"UserName": "deploy"}]}]
+        return Pg()
+    def list_access_keys(self, UserName): return {"AccessKeyMetadata": self.keys}
+    def get_access_key_last_used(self, AccessKeyId):
+        return {"AccessKeyLastUsed": {"LastUsedDate": P.NOW - _dt.timedelta(days=2)} if AccessKeyId.endswith("USED") else {}}
+
+def test_iam_keys_flag_old_and_root_keys_only():
+    old = {"AccessKeyId": "AKIAEXAMPLEUSED", "Status": "Active", "CreateDate": P.NOW - _dt.timedelta(days=400)}
+    idle = {"AccessKeyId": "AKIAEXAMPLEIDLE", "Status": "Active", "CreateDate": P.NOW - _dt.timedelta(days=120)}
+    new = {"AccessKeyId": "AKIAEXAMPLENEW1", "Status": "Active", "CreateDate": P.NOW - _dt.timedelta(days=30)}
+    off = {"AccessKeyId": "AKIAEXAMPLEOFF1", "Status": "Inactive", "CreateDate": P.NOW - _dt.timedelta(days=900)}
+    r = P.Results(); notes = []
+    P.scan_iam_keys(r, _FakeIAM([old, idle, new, off], root_keys=1), notes.append)
+    assert not notes, notes
+    by = {f.asset: f for f in r.findings}
+    assert by["root user"].severity == "high"
+    assert by["IAM user deploy, key ending USED"].severity == "medium"        # over a year
+    assert "Replace it" in by["IAM user deploy, key ending USED"].fix
+    assert by["IAM user deploy, key ending IDLE"].fix.startswith("Not used")   # never used: delete
+    assert len(r.findings) == 3                                                # new and inactive keys pass
+    assert all(P.lane_of(f) == 5 for f in r.findings)
+
+# --- private keys in code and binaries ---------------------------------------
+
+_BODY = _b64.b64encode(b"\x30\x82" + b"\x00" * 60).decode()
+RSA_PEM = f"-----BEGIN RSA PRIVATE KEY-----\n{_BODY}\n-----END RSA PRIVATE KEY-----\n".encode()
+ENC_PEM = f"-----BEGIN ENCRYPTED PRIVATE KEY-----\n{_BODY}\n-----END ENCRYPTED PRIVATE KEY-----\n".encode()
+
+def _openssh(cipher: bytes) -> bytes:
+    raw = b"openssh-key-v1\x00" + len(cipher).to_bytes(4, "big") + cipher + b"\x00" * 40
+    return b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + _b64.b64encode(raw) + b"\n-----END OPENSSH PRIVATE KEY-----\n"
+
+def test_find_private_keys_reads_headers_and_cipher_only():
+    assert P.find_private_keys(RSA_PEM) == [("RSA PRIVATE KEY", False)]
+    assert P.find_private_keys(ENC_PEM) == [("ENCRYPTED PRIVATE KEY", True)]
+    assert P.find_private_keys(_openssh(b"none")) == [("OPENSSH PRIVATE KEY", False)]
+    assert P.find_private_keys(_openssh(b"aes256-ctr")) == [("OPENSSH PRIVATE KEY", True)]
+    env = b"GRAPH_PRIVATE_KEY_B64=" + _b64.b64encode(RSA_PEM) + b"\n"         # PEM wrapped in base64 again
+    assert P.find_private_keys(env) == [("RSA PRIVATE KEY (base64 encoded)", False)]
+    js = b'{"private_key": "' + RSA_PEM.replace(b"\n", b"\\n") + b'"}'         # service-account JSON
+    assert P.find_private_keys(js) == [("RSA PRIVATE KEY", False)]
+    assert P.find_private_keys(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----") == []
+
+def test_code_dir_separates_committed_untracked_and_fixture_keys():
+    with _tf.TemporaryDirectory() as d:
+        def put(rel, data):
+            p = _os.path.join(d, rel); _os.makedirs(_os.path.dirname(p), exist_ok=True)
+            open(p, "wb").write(data)
+        put("deploy/server.key", RSA_PEM)
+        put("tests/fixtures/client.pem", RSA_PEM)
+        put("app/config.yaml", b"tls:\n  key: |\n" + RSA_PEM)
+        _sp.run(["git", "init", "-q", d], check=True)
+        _sp.run(["git", "-C", d, "add", "."], check=True)
+        put(".env", b"KEY_B64=" + _b64.b64encode(RSA_PEM) + b"\n")             # never committed
+        r = P.Results(); P.scan_code_dir(r, d)
+        by = {_os.path.relpath(f.asset, d): f for f in r.findings if "private key" in f.title.lower()}
+        assert by["deploy/server.key"].title == "Private key committed to source" and by["deploy/server.key"].severity == "high"
+        assert by["app/config.yaml"].severity == "high"
+        assert by["tests/fixtures/client.pem"].severity == "low"
+        assert by[".env"].title == "Private key in a source tree" and by[".env"].severity == "medium"
+        assert all(P.lane_of(f) == 3 for f in by.values())
+
+def test_fixture_detection_uses_words_below_the_scan_root():
+    F = P.looks_like_fixture
+    assert F("/repo/tests/client.pem", "/repo") and F("/repo/keys/server.example.key", "/repo")
+    assert F("/repo/a/test-key.pem", "/repo")
+    assert not F("/repo/keys/latest.pem", "/repo")              # "test" inside a word is not a fixture
+    assert not F("/home/me/examples/app/server.key", "/home/me/examples/app")   # the root's own name is ignored
+
+def test_key_inside_a_jar_is_reported_once():
+    import zipfile, io
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("META-INF/signing.pem", RSA_PEM + RSA_PEM)
+    with _tf.TemporaryDirectory() as d:
+        open(_os.path.join(d, "app.jar"), "wb").write(buf.getvalue())
+        r = P.Results(); P.scan_bin_dir(r, d, 10)
+        keys = [f for f in r.findings if f.title == "Private key embedded in a binary"]
+        assert len(keys) == 1 and keys[0].severity == "high" and keys[0].asset.endswith("!META-INF/signing.pem")
+        assert P.lane_of(keys[0]) == 3
+
+# --- pacing and the scan manifest --------------------------------------------
+
+def test_rate_limiter_spaces_connections():
+    rl = P.RateLimiter(50)
+    t0 = _time.monotonic()
+    for _ in range(11):
+        rl.wait()
+    assert _time.monotonic() - t0 >= 0.19                    # 10 gaps of 20 ms
+    off = P.RateLimiter(None); t0 = _time.monotonic()
+    for _ in range(1000):
+        off.wait()
+    assert _time.monotonic() - t0 < 0.1
+
+def test_manifest_only_writes_plan_and_touches_nothing():
+    with _tf.TemporaryDirectory() as d:
+        rc = P.main(["--target", "app.example.test:443", "--cidr", "10.0.0.0/30", "--manifest-only", "--rate", "5",
+                     "--source-ip", "203.0.113.5", "--out", d, "--no-open"])
+        assert rc == 0
+        assert sorted(_os.listdir(d)) == ["scan-manifest.json"]   # no report: nothing was scanned
+        m = _json.load(open(_os.path.join(d, "scan-manifest.json")))
+        assert m["status"] == "planned" and m["source"]["public_ip"] == "203.0.113.5"
+        assert m["traffic"]["max_new_connections_per_second"] == 5
+        assert m["networks_to_sweep"][0]["cidr"] == "10.0.0.0/30"
+        assert m["endpoints"] == [{"host": "app.example.test", "port": 443, "protocol": "tls", "starttls": None,
+                                   "found_by": "cli"}]
+        assert str(P.tls_handshakes(False)) in m["traffic"]["what_it_does"]
+    P.RATE.set(None)
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)

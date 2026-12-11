@@ -40,10 +40,10 @@ Flags still work through the launchers: `./run.sh --domain acme.com --org Acme`.
 |---|---|---|
 | TLS endpoints | Real handshakes with the `openssl` binary: TLS versions, PQC and classical key exchange groups, cipher suites, full certificate chain | 2, 3, 4 |
 | SSH endpoints | Reads the server's offered algorithms (no login): PQC key exchange, host keys, ciphers | 4, 5 |
-| Certificate files | Finds .pem/.crt/.cer/.der files, rates key, signature, expiry; flags unencrypted private keys (content is not read) | 3, 4 |
-| Source code and configs | Pattern match for RSA, P-256, SHA-1, SHA-256/384/512, AES-128/256, 3DES, old TLS (Python, Go, Java, .NET, Node, nginx, Apache, OpenSSL), SSH algorithms, ML-KEM, ML-DSA. Reads extensionless files such as `sshd_config`, `Dockerfile` and shell scripts | 2, 5 |
-| Binaries, packages, firmware | `--bin-dir`: ELF, PE, Mach-O, firmware images, JAR/APK/WAR contents. Finds crypto library versions (OpenSSL, mbed TLS, wolfSSL, BoringSSL, liboqs), algorithm names in strings, and embedded certificates | 4, 5 |
-| AWS (optional) | Read-only: ACM certs, Private CA, load balancer TLS policies, API Gateway, CloudFront | 2, 3, 4 |
+| Certificate files | Finds .pem/.crt/.cer/.der files, rates key, signature, expiry; flags unencrypted private keys (content is not read). Certificates you issue yourself that live longer than 90 days are flagged too: a stolen key stays usable until expiry | 3, 4 |
+| Source code and configs | Pattern match for RSA, P-256, SHA-1, SHA-256/384/512, AES-128/256, 3DES, old TLS (Python, Go, Java, .NET, Node, nginx, Apache, OpenSSL), SSH algorithms, ML-KEM, ML-DSA. Reads extensionless files such as `sshd_config`, `Dockerfile` and shell scripts. Finds private keys in code, config and `.env` files, including PEM keys base64-encoded into one variable, and says whether each one is committed to git | 2, 4, 5 |
+| Binaries, packages, firmware | `--bin-dir`: ELF, PE, Mach-O, firmware images, JAR/APK/WAR contents. Finds crypto library versions (OpenSSL, mbed TLS, wolfSSL, BoringSSL, liboqs), algorithm names in strings, embedded certificates, and private keys shipped inside the build | 4, 5 |
+| AWS (optional) | Read-only: ACM certs, Private CA, load balancer TLS policies, API Gateway, CloudFront, and IAM access keys older than 90 days or held by the root user (needs `iam:ListUsers`, `iam:ListAccessKeys`, `iam:GetAccessKeyLastUsed`, `iam:GetAccountSummary`; no secret is read) | 2, 3, 4 |
 
 ## How it finds endpoints
 
@@ -109,6 +109,22 @@ python3 cnsa_scan.py --targets hosts.txt --domain acme.com --aws --cert-dir ./ce
 
 Useful options: `--quick` (skip cipher tests, about 3x faster), `--workers 16`, `--timeout 5`, `--max-hosts`.
 
+### Tell the security team before you scan
+
+Automated attacks now arrive as fast bursts of handshakes, and security teams are told to block exactly
+that. A scan of someone else's network should not look like one. Write the plan first, send it, then run
+the same command without `--manifest-only`:
+
+```bash
+python3 cnsa_scan.py --domain acme.com --cidr 10.10.0.0/22 --rate 5 --source-ip 203.0.113.5 --manifest-only
+```
+
+`scan-manifest.json` lists every endpoint, the networks and ports to sweep, the source IP, the rate,
+and what the traffic is: TLS and SSH handshakes only, no logins. `--manifest-only` does the crt.sh and
+AWS lookups but touches no endpoint and runs no sweep. `--rate 5` caps new connections at 5 per second
+across all workers; a full TLS test makes up to 28 handshakes per endpoint. Every normal run also writes
+the manifest, with start and finish times, next to the report.
+
 ## Issue your own CNSA 2.0 certificates
 
 Public certificate authorities cannot issue ML-DSA certificates yet, and browsers cannot verify them.
@@ -127,8 +143,9 @@ python3 cnsa_scan.py init-ca --dir cnsa-pki --host internal.acme.com --force
 ```
 
 It writes `ca.crt`, `ca.key` (mode 600), the server pair, and a `NOTES.md` with the nginx lines, the
-commands to install the root on Linux, macOS, Windows, Python and Node, and a one-command handshake
-test. Served with `-groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384`, the result is
+commands to install the root on Linux, macOS, Windows, Python and Node, a one-command handshake
+test, and a cron line that renews the server certificate monthly. Server certificates last 90 days
+by default (`--days`), so a stolen server key stops working within a quarter. Served with `-groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384`, the result is
 ML-KEM-1024, ML-DSA-87 and AES-256-GCM end to end.
 
 Needs OpenSSL 3.5 or later for ML-DSA. **No browser verifies an ML-DSA certificate today**, even from
@@ -145,6 +162,7 @@ Exit code: `2` if any critical finding, `1` if any high, `0` otherwise. This let
 | `findings.csv` | Work list, sorted in roadmap order. `Do next` and `Lane` say which lane each finding is in, `Blocked on` is filled in when nothing can be done yet, `Owner` and `Status` are empty for your tracking. |
 | `inventory.csv` | NSA step 1 list. Fill in `Owner`, `Make/Model/Patch`, `Can upgrade?`, `Plan` to build the step 6 mitigation plan. |
 | `cbom.json` | CycloneDX 1.6 Cryptographic Bill of Materials, for tools that read CBOM. |
+| `scan-manifest.json` | What was scanned, from which IP, how fast, and when. For the target's security team. |
 
 ## What to do next
 
@@ -205,6 +223,7 @@ make is visible. Use both to track progress between scans, not as a compliance g
 * **A clean result is not proof.** What it finds is real enough to act on, but files it did not read (see the Coverage table in the report) or patterns no rule matches can still hold weak crypto.
 * Binary and firmware results come from strings and embedded certificates only. Compressed or encrypted firmware and crypto with no readable names are missed.
 * HSMs, VPN appliances, Wi-Fi, smart cards, and IPsec/IKE are not scanned. Ask vendors for written PQC statements.
+* Private keys are found by their PEM header, also when base64-encoded once more. Keys in PKCS#12 (`.pfx`, `.p12`), Java keystores, raw DER or a cloud KMS are not seen. Keys under test, fixture or example paths are reported as low, not ignored.
 * Code results come from pattern matching and include false positives. For deep analysis, use CBOMkit or sonar-cryptography.
 * AWS load balancer ratings use policy names. The live TLS scan of the same endpoint is the ground truth.
 * Removing X25519 and P-256 from public websites can break old clients. Check your client mix first.
