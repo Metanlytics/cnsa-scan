@@ -19,6 +19,7 @@ For post-quantum TLS tests, the openssl binary must be OpenSSL 3.5 or newer.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import csv
 import datetime as dt
@@ -32,6 +33,8 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -46,6 +49,32 @@ except ImportError:  # pragma: no cover
 
 VERSION = "1.0.0"
 NOW = dt.datetime.now(dt.timezone.utc)
+
+
+class RateLimiter:
+    """At most `rate` new connections per second, shared by every thread. A scan that arrives as a burst
+    looks like the automated attacks defenders are now told to block, so --rate lets you slow it down."""
+    def __init__(self, rate: float | None = None) -> None:
+        self.lock = threading.Lock()
+        self.next = 0.0
+        self.set(rate)
+
+    def set(self, rate: float | None) -> None:
+        self.rate = rate if rate and rate > 0 else None
+        self.interval = 1.0 / self.rate if self.rate else 0.0
+
+    def wait(self) -> None:
+        if not self.interval:
+            return
+        with self.lock:
+            now = time.monotonic()
+            slot = max(now, self.next)
+            self.next = slot + self.interval
+        if slot > now:
+            time.sleep(slot - now)
+
+
+RATE = RateLimiter()
 
 # --------------------------------------------------------------------------
 # Rating model
@@ -70,6 +99,11 @@ NSA_STEPS = {
     5: "Update and upgrade software and firmware to enable PQC",
     6: "Triage non-upgradable systems, detect weak crypto",
 }
+
+# Longest life a machine credential should have before it is flagged. Applies to certificates
+# you issue yourself (not publicly trusted ones) and to AWS access keys.
+MAX_PRIVATE_CERT_DAYS = 90
+MAX_ACCESS_KEY_DAYS = 90
 
 
 # --------------------------------------------------------------------------
@@ -393,6 +427,19 @@ def record_cert(res: Results, ci: CertInfo, location: str, source: str, role: st
         res.add_finding(severity=sev, nsa_step=step, category="Certificate", asset=location, source=source,
                         title=f"{kind} uses {ci.key_label} / {ci.sig_label}",
                         detail=f"{ci.subject}; rating: {STATUS[ci.status][0]}", fix=fix, blocked=blocked)
+    # A machine credential that lives for years stays usable for years after its key is stolen.
+    # Public leaves are left alone: the CA/Browser Forum sets their lifetime and it is already
+    # shrinking. CA certificates and certificates baked into firmware are long-lived on purpose.
+    life = (ci.not_after - ci.not_before).days
+    if (not ci.is_ca and not public and source != "binary" and life > MAX_PRIVATE_CERT_DAYS
+            and ci.not_after > NOW):
+        res.add_finding(severity="low", nsa_step=4, category="Certificate", asset=location, source=source,
+                        title=f"Long-lived certificate: {life} days",
+                        detail=f"{ci.subject}; valid {ci.not_before:%Y-%m-%d} to {ci.not_after:%Y-%m-%d}",
+                        fix=(f"Issue it for {MAX_PRIVATE_CERT_DAYS} days or less and automate renewal (ACME, "
+                             f"cert-manager, or `cnsa_scan.py init-ca --days {MAX_PRIVATE_CERT_DAYS}` from cron). "
+                             "A stolen key stays usable until the certificate expires, so a shorter life closes "
+                             "that window sooner."))
     days = (ci.not_after - NOW).days
     if days < 0:
         res.add_finding(severity="high", nsa_step=4, category="Certificate", asset=location, source=source,
@@ -486,6 +533,7 @@ def resolves(name: str) -> bool:
 
 def port_open(host: str, port: int, timeout: float) -> bool:
     try:
+        RATE.wait()
         with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
@@ -495,6 +543,7 @@ def port_open(host: str, port: int, timeout: float) -> bool:
 def sniff_ssh(host: str, port: int, timeout: float) -> bool:
     """True if the service sends an SSH banner right after connect."""
     try:
+        RATE.wait()
         with socket.create_connection((host, port), timeout=timeout) as s:
             s.settimeout(timeout)
             return s.recv(8).startswith(b"SSH-")
@@ -665,7 +714,42 @@ def scan_aws(res: Results, regions: list[str], profile: str | None) -> list[Targ
                                 targets.append(Target(name, 443, "tls", None, "aws-route53"))
     except Exception as e:
         note(f"Route 53 failed: {e}")
+
+    scan_iam_keys(res, sess, note)
     return targets
+
+
+def scan_iam_keys(res: Results, sess, note) -> None:
+    """Flag long-lived IAM access keys, and root user keys. Reads metadata only, never a secret."""
+    try:
+        iam = sess.client("iam")
+        if iam.get_account_summary()["SummaryMap"].get("AccountAccessKeysPresent"):
+            res.add_finding(severity="high", nsa_step=4, category="AWS IAM", asset="root user", source="aws",
+                            title="Root user has access keys",
+                            detail="Root access keys cannot be limited by any IAM policy.",
+                            fix="Delete the root user's access keys. Use IAM roles or IAM Identity Center instead.")
+        for page in iam.get_paginator("list_users").paginate():
+            for u in page.get("Users", []):
+                for k in iam.list_access_keys(UserName=u["UserName"]).get("AccessKeyMetadata", []):
+                    if k.get("Status") != "Active":
+                        continue
+                    age = (NOW - k["CreateDate"]).days
+                    if age <= MAX_ACCESS_KEY_DAYS:
+                        continue
+                    used = iam.get_access_key_last_used(AccessKeyId=k["AccessKeyId"]).get("AccessKeyLastUsed", {})
+                    last = used.get("LastUsedDate")
+                    seen = f"last used {last:%Y-%m-%d}" if last else "never used"
+                    idle = last is None or (NOW - last).days > MAX_ACCESS_KEY_DAYS
+                    res.add_finding(
+                        severity="medium" if age > 365 else "low", nsa_step=4, category="AWS IAM",
+                        asset=f"IAM user {u['UserName']}, key ending {k['AccessKeyId'][-4:]}", source="aws",
+                        title=f"Long-lived access key: {age} days",
+                        detail=f"Created {k['CreateDate']:%Y-%m-%d}, {seen}.",
+                        fix=("Not used in the last 90 days: delete it." if idle else
+                             "Replace it with short-lived credentials: an IAM role for workloads, IAM Identity "
+                             f"Center for people. If the key has to stay, rotate it every {MAX_ACCESS_KEY_DAYS} days."))
+    except Exception as e:
+        note(f"IAM access keys failed: {e}")
 
 
 # --------------------------------------------------------------------------
@@ -698,6 +782,7 @@ class OpenSSL:
         if t.starttls:
             cmd += ["-starttls", t.starttls]
         cmd += args
+        RATE.wait()
         try:
             p = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=self.timeout)
         except subprocess.TimeoutExpired:
@@ -884,6 +969,7 @@ def _ssh_rate(name: str, table: dict) -> str:
 
 
 def ssh_kexinit(host: str, port: int, timeout: int) -> dict:
+    RATE.wait()
     with socket.create_connection((host, port), timeout=timeout) as s:
         s.settimeout(timeout)
         f = s.makefile("rb")
@@ -964,6 +1050,118 @@ CERT_EXT = {".pem", ".crt", ".cer", ".der", ".cert", ".ca-bundle"}
 SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build", "target",
              ".tox", "site-packages", ".idea", ".terraform"}
 KEY_HDR = re.compile(rb"-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----")
+# A PEM file that was base64 encoded again to fit in one environment variable or YAML value.
+# "-----BEGIN" always encodes to the same prefix when it starts the value.
+B64_PEM_RE = re.compile(rb"LS0tLS1CRUdJTi[A-Za-z0-9+/]{40,}={0,2}")
+KEY_EXT = CERT_EXT | {".key", ".p8", ".pk8", ".pkcs8", ".ppk", ".asc", ".txt", ".env"}
+SSH_KEY_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"}
+FIXTURE_PARTS = {"test", "tests", "testdata", "test-data", "fixtures", "fixture", "__tests__", "spec", "specs",
+                 "example", "examples", "sample", "samples", "testing", "mock", "mocks"}
+MAX_KEY_FINDINGS = 200
+
+
+def _openssh_encrypted(data: bytes, start: int) -> bool:
+    """An OpenSSH key's header never says whether it is encrypted; the cipher name inside does."""
+    end = data.find(b"-----END", start)
+    body = data[data.find(b"-----", start + 11) + 5:end if end > 0 else start + 4000]
+    body = re.sub(rb"\\n|\\r|\s", b"", body)[:200]
+    try:
+        raw = base64.b64decode(body[: len(body) // 4 * 4])
+    except Exception:
+        return False
+    magic = b"openssh-key-v1\x00"
+    if not raw.startswith(magic) or len(raw) < len(magic) + 4:
+        return False
+    n = struct.unpack(">I", raw[len(magic):len(magic) + 4])[0]
+    return raw[len(magic) + 4:len(magic) + 4 + n] != b"none"
+
+
+def find_private_keys(data: bytes) -> list[tuple[str, bool]]:
+    """(key type, encrypted?) for each private key in data: plain PEM, or PEM base64-encoded once more.
+    Only the header and the cipher name are read, never the key material."""
+    out = []
+    for m in KEY_HDR.finditer(data):
+        kind = m.group(1).decode()
+        if kind == "OPENSSH PRIVATE KEY":
+            enc = _openssh_encrypted(data, m.start())
+        else:
+            enc = "ENCRYPTED" in kind or b"Proc-Type: 4,ENCRYPTED" in data[m.end():m.end() + 200]
+        out.append((kind, enc))
+    for m in B64_PEM_RE.finditer(data):
+        blob = m.group(0)
+        try:
+            inner = base64.b64decode(blob + b"=" * (-len(blob) % 4))
+        except Exception:
+            continue
+        out += [(f"{kind} (base64 encoded)", enc) for kind, enc in find_private_keys(inner)
+                if "base64" not in kind]
+    return out
+
+
+FIXTURE_NAME = re.compile(r"(?:^|[._-])(?:test|example|sample|dummy|fake|mock)s?(?:[._-]|$)")
+
+
+def looks_like_fixture(path: str, root: str = "") -> bool:
+    """Judged on the path below the scan root, so scanning ~/work/examples does not mark every key a fixture."""
+    rel = os.path.relpath(path, root) if root else path
+    parts = {p.lower() for p in re.split(r"[\\/]", rel)}
+    return bool(parts & FIXTURE_PARTS) or bool(FIXTURE_NAME.search(os.path.basename(rel).lower()))
+
+
+class GitTracked:
+    """Answers "is this file committed?" with one `git ls-files` per repository. None when git is missing
+    or the file is not inside a repository."""
+    def __init__(self) -> None:
+        self.roots: dict[str, set[str] | None] = {}
+
+    def _root(self, path: str) -> str | None:
+        d = os.path.dirname(os.path.abspath(path))
+        while True:
+            if os.path.exists(os.path.join(d, ".git")):
+                return d
+            up = os.path.dirname(d)
+            if up == d:
+                return None
+            d = up
+
+    def __call__(self, path: str) -> bool | None:
+        root = self._root(path)
+        if root is None:
+            return None
+        if root not in self.roots:
+            try:
+                r = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True, timeout=60)
+                self.roots[root] = ({os.path.join(root, p) for p in r.stdout.decode("utf-8", "replace").split("\0") if p}
+                                    if r.returncode == 0 else None)
+            except (OSError, subprocess.SubprocessError):
+                self.roots[root] = None
+        tracked = self.roots[root]
+        return None if tracked is None else os.path.abspath(path) in tracked
+
+
+def report_key(res: Results, location: str, kind: str, enc: bool, where: str, source: str, category: str,
+               committed: bool | None = None, root: str = "") -> None:
+    """One finding per private key found outside a key store. `where` is "source" or "binary"."""
+    if where == "binary":
+        sev, title = ("medium" if enc else "high"), "Private key embedded in a binary"
+        fix = ("Treat the key as public: anyone with a copy of this file has it. Issue a new key, move it out "
+               "of the build into a secret store or the device's secure element, then rebuild and ship.")
+    elif committed:
+        sev, title = ("medium" if enc else "high"), "Private key committed to source"
+        fix = ("Rotate the key first: deleting the file does not remove it from git history or from anyone's "
+               "clone. Then delete it from the repository, purge the history if the repository is public, "
+               "and load the key from a secret store at runtime.")
+    else:
+        sev, title = ("info" if enc else "medium"), "Private key in a source tree"
+        fix = ("Move it out of the source tree into a secret store, and add the file to .gitignore so it is "
+               "never committed.")
+    if enc:
+        title = "Encrypted " + title[0].lower() + title[1:]
+    detail = f"{kind} (key material not read)"
+    if looks_like_fixture(location.replace("!", os.sep), root) and sev in ("high", "medium"):
+        sev, detail = "low", detail + "; the path looks like a test fixture, confirm it is not a real key"
+    res.add_finding(severity=sev, nsa_step=4, category=category, asset=location, source=source,
+                    title=title, detail=detail, fix=fix)
 
 
 def walk(root: str):
@@ -985,12 +1183,12 @@ def scan_cert_dir(res: Results, root: str) -> None:
             data = open(path, "rb").read()
         except OSError:
             continue
-        m = KEY_HDR.search(data)
-        if m:
-            enc = b"ENCRYPTED" in m.group(1) or b"Proc-Type: 4,ENCRYPTED" in data
+        keys = find_private_keys(data)
+        if keys:
+            kind, enc = keys[0]
             res.add_finding(severity="info" if enc else "medium", nsa_step=4, category="Key file", asset=path,
                             source="files", title=("Encrypted" if enc else "Unencrypted") + " private key on disk",
-                            detail=f"{m.group(1).decode()} (content not read)",
+                            detail=f"{kind} (content not read)",
                             fix="Move keys to a vault or HSM; track owner and rotation.")
         for c in load_certs(data):
             try:
@@ -1082,28 +1280,47 @@ def code_candidate(path: str) -> bool:
     return False
 
 
+def key_candidate(path: str) -> bool:
+    """Files worth checking for a private key: everything code_candidate reads, plus key and .env files."""
+    name = os.path.basename(path).lower()
+    return (os.path.splitext(name)[1] in KEY_EXT or name.startswith(".env") or name in SSH_KEY_NAMES
+            or code_candidate(path))
+
+
 def scan_code_dir(res: Results, root: str) -> None:
     hits: dict[str, list[tuple[str, int, str]]] = {}
     stats = {"read": 0, "skipped_type": 0, "skipped_size": 0, "unreadable": 0}
+    tracked = GitTracked()
+    nkeys = 0
     for path in walk(root):
-        if not code_candidate(path):
+        is_code = code_candidate(path)
+        if not (is_code or key_candidate(path)):
             stats["skipped_type"] += 1
             continue
         try:
             if os.path.getsize(path) > 2_000_000:
                 stats["skipped_size"] += 1
                 continue
-            text = open(path, "r", encoding="utf-8", errors="ignore").read()
+            raw = open(path, "rb").read()
         except OSError:
             stats["unreadable"] += 1
             continue
         stats["read"] += 1
+        for kind, enc in find_private_keys(raw):
+            nkeys += 1
+            if nkeys <= MAX_KEY_FINDINGS:
+                report_key(res, path, kind, enc, "source", "code", "Code", committed=tracked(path), root=root)
+        if not is_code:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
         for ln, line in enumerate(text.splitlines(), 1):
             if len(line) > 4000:
                 continue
             for name, rx, st, prim, step in CODE_RE:
                 if rx.search(line):
                     hits.setdefault(name, []).append((path, ln, line.strip()[:120]))
+    if nkeys > MAX_KEY_FINDINGS:
+        res.notes.append(f"{root}: {nkeys} private keys found, only the first {MAX_KEY_FINDINGS} are listed.")
     res.coverage.append(("Code and config", root, stats))
     _report_hits(res, hits, root, "code", "Code")
 
@@ -1176,6 +1393,11 @@ def _scan_blob(res: Results, data: bytes, label: str, root: str, hits: dict, lib
         if ci.sha256 not in seen:
             seen.add(ci.sha256)
             record_cert(res, ci, f"{label} (embedded)", "binary", "Embedded certificate")
+    for kind, enc in find_private_keys(data):                # signing or TLS keys shipped inside the build
+        tag = f"key:{label}:{kind}"
+        if tag not in seen:
+            seen.add(tag)
+            report_key(res, label, kind, enc, "binary", "binary", "Binary", root=root)
     for name, rx, st in LIB_RE:
         m = rx.search(data)
         if m:
@@ -1271,6 +1493,8 @@ def lane_of(f: Finding) -> int:
     if c == "Code":
         return 3
     if c == "Binary":
+        if "private key" in t.lower():
+            return 3        # rebuild without the key: it ships with the next release
         return 4            # a crypto library version: the work is an upgrade
     if c.startswith("AWS"):
         return 2 if ("TLS 1.0" in t or "old TLS" in t or t.startswith("Listener policy")) else 5
@@ -1324,6 +1548,60 @@ def _cell(v) -> str:
     """Stop spreadsheet formula injection from server-controlled text (cert names, banners)."""
     v = "" if v is None else str(v)
     return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+def tls_handshakes(quick: bool) -> int:
+    """Most handshakes scan_tls makes to one endpoint: certificate, versions, groups, then suites."""
+    n = 1 + 4 + len(PQ_GROUPS) + len(CLASSIC_GROUPS)
+    return n if quick else n + len(TLS13_SUITES) + len(TLS12_PROBES)
+
+
+def write_manifest(out: str, args, targets: list[Target], started: dt.datetime,
+                   finished: dt.datetime | None) -> str:
+    """scan-manifest.json: what will be (or was) scanned, from where, how fast. Hand it to the target's
+    security team before the scan so the traffic is not mistaken for an automated attack."""
+    def local_ip() -> str | None:
+        # Asks the OS which interface would route to the first target. A UDP connect sends no packet.
+        host = next((t.host for t in targets), "192.0.2.1")
+        try:
+            with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((host, 9))
+                return s.getsockname()[0]
+        except OSError:
+            return None
+
+    manifest = {
+        "tool": f"cnsa-scan {VERSION}",
+        "status": "finished" if finished else "planned",
+        "started_utc": started.isoformat(timespec="seconds") if finished else None,
+        "finished_utc": finished.isoformat(timespec="seconds") if finished else None,
+        "written_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "organization": args.org or None,
+        "source": {
+            "public_ip": args.source_ip,
+            "local_ip": local_ip(),
+            "hostname": socket.gethostname(),
+            "note": None if args.source_ip else "Public IP not looked up. Pass --source-ip so the security team can match it.",
+        },
+        "traffic": {
+            "max_new_connections_per_second": RATE.rate,
+            "parallel_endpoints": args.workers,
+            "handshake_timeout_seconds": args.timeout,
+            "cipher_suite_tests": not args.quick,
+            "what_it_does": ("TLS and SSH handshakes only: no login attempts, no credentials, no payloads. "
+                             f"Up to {tls_handshakes(False)} TLS handshakes per endpoint "
+                             f"({tls_handshakes(True)} with --quick), one connection per SSH endpoint."),
+            "http_user_agent": f"cnsa-scan/{VERSION} (used only for the crt.sh lookup)",
+        },
+        "networks_to_sweep": [{"cidr": c, "ports": args.ports} for c in args.cidr],
+        "domains_from_certificate_transparency": args.domain,
+        "endpoints": [{"host": t.host, "port": t.port, "protocol": t.proto, "starttls": t.starttls,
+                       "found_by": t.source} for t in targets],
+    }
+    path = os.path.join(out, "scan-manifest.json")
+    with open(path, "w") as f:
+        json.dump(manifest, f, indent=2)
+    return path
 
 
 def write_csvs(res: Results, out: str) -> None:
@@ -1742,7 +2020,8 @@ def init_ca(argv: list[str]) -> int:
                     help="DNS name or IP for the server certificate, repeatable. Omit to create the root only.")
     ap.add_argument("--dir", default="cnsa-pki", help="output folder (default cnsa-pki)")
     ap.add_argument("--name", default="CNSA 2.0 Internal Root", help="root CA common name")
-    ap.add_argument("--days", type=int, default=365, help="server certificate lifetime (default 365)")
+    ap.add_argument("--days", type=int, default=MAX_PRIVATE_CERT_DAYS,
+                    help=f"server certificate lifetime (default {MAX_PRIVATE_CERT_DAYS})")
     ap.add_argument("--ca-days", type=int, default=3650, help="root lifetime (default 3650)")
     ap.add_argument("--openssl", help="path to an OpenSSL 3.5+ binary")
     ap.add_argument("--force", action="store_true", help="overwrite an existing server certificate")
@@ -1884,6 +2163,15 @@ Then scan it, to confirm from the outside what it actually negotiates:
 ```
 python3 cnsa_scan.py --target {(a.host[0] + ':8443') if a.host else 'internal.example.com:443'}
 ```
+
+Run the renewal from cron so it does not depend on anyone remembering. This line renews on the 1st of
+every month at 03:00 and reloads nginx; change the reload for your server:
+
+```
+0 3 1 * * python3 {os.path.abspath(__file__)} init-ca --dir {os.path.abspath(d)} {' '.join(f'--host {h}' for h in a.host) or '--host internal.example.com'} --force && nginx -s reload
+```
+
+A short life is the point: a stolen server key stops working when its certificate expires.
 """
 
 
@@ -1911,6 +2199,10 @@ def main(argv=None) -> int:
     o.add_argument("--timeout", type=int, default=8, help="seconds per handshake (default 8)")
     o.add_argument("--workers", type=int, default=8, help="endpoints scanned in parallel (default 8)")
     o.add_argument("--quick", action="store_true", help="skip cipher suite tests")
+    o.add_argument("--rate", type=float, help="at most this many new connections per second, across all workers")
+    o.add_argument("--manifest-only", action="store_true",
+                   help="write scan-manifest.json for the target's security team and stop, before any endpoint is touched")
+    o.add_argument("--source-ip", help="public IP the scan comes from, recorded in scan-manifest.json")
     o.add_argument("--skip-unresolved", action="store_true", help="drop discovered names that do not resolve in DNS")
     o.add_argument("--max-hosts", type=int, default=4096, help="max hosts per --cidr (default 4096)")
     o.add_argument("-i", "--interactive", action="store_true", help="ask questions instead of using flags")
@@ -1931,6 +2223,8 @@ def main(argv=None) -> int:
 
     out = args.out or f"cnsa-report-{NOW:%Y%m%d-%H%M}"
     os.makedirs(out, exist_ok=True)
+    RATE.set(args.rate)
+    started = dt.datetime.now(dt.timezone.utc)
     res = Results()
     scope: dict[str, object] = {}
     targets: dict[str, Target] = {}
@@ -1964,7 +2258,7 @@ def main(argv=None) -> int:
             log(f"  failed: {e}")
 
     ports = [int(p) for p in args.ports.split(",") if p.strip()]
-    for c in args.cidr:
+    for c in ([] if args.manifest_only else args.cidr):    # a sweep touches the network, so plan it, do not run it
         log(f"Sweeping {c} on {len(ports)} ports ...")
         found = discover_cidr(c, ports, min(args.timeout, 2), args.workers, args.max_hosts)
         with cf.ThreadPoolExecutor(max_workers=32) as ex:
@@ -1977,6 +2271,12 @@ def main(argv=None) -> int:
         log("Reading AWS (read-only) ...")
         for t in scan_aws(res, args.aws_region, args.aws_profile):
             add(t)
+
+    if args.manifest_only:
+        path = write_manifest(out, args, list(targets.values()), started, None)
+        log(f"Manifest: {os.path.abspath(path)}. Nothing was scanned. Send it to the security team, then run "
+            "the same command without --manifest-only.")
+        return 0
 
     tls_t = [t for t in targets.values() if t.proto == "tls"]
     ssh_t = [t for t in targets.values() if t.proto == "ssh"]
@@ -2033,6 +2333,7 @@ def main(argv=None) -> int:
     write_csvs(res, out)
     write_cbom(res, out, args.org)
     write_html(res, out, meta)
+    write_manifest(out, args, list(targets.values()), started, dt.datetime.now(dt.timezone.utc))
     c = severity_counts(res)
     log(f"Done. {len(res.assets)} assets, findings: {c}. Score {readiness_score(res)}.")
     plan = roadmap(res)
